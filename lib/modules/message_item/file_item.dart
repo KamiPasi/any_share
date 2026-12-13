@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as p;
 import 'package:get/get.dart' hide Response;
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:global_repository/global_repository.dart';
@@ -12,7 +11,9 @@ import 'package:speed_share/controllers/controllers.dart';
 import 'package:speed_share/services/services.dart';
 import 'package:speed_share/models/models.dart';
 import 'package:speed_share/themes/app_ui.dart';
+import 'package:speed_share/utils/file_util.dart' as local;
 import 'package:speed_share/widgets/ui_kit.dart';
+import 'received_file_actions.dart';
 
 class FileItem extends StatefulWidget {
   /// 消息model
@@ -31,15 +32,12 @@ class FileItem extends StatefulWidget {
 }
 
 class _FileItemState extends State<FileItem> {
-  ChatController chatController = Get.find();
   SettingController settingController = Get.find();
   DownloadController downloadController = Get.find();
-  FileMessage? info;
 
   @override
   void initState() {
     super.initState();
-    info = widget.info;
     // 开启自动下载，且是来自其他设备的消息
     if (!GetPlatform.isWeb && canAutoDownload()) {
       downloadController.downloadFile(url, settingController.savePath);
@@ -50,32 +48,21 @@ class _FileItemState extends State<FileItem> {
     if (widget.sendByUser!) {
       return false;
     }
-    if (downloadController.progress.containsKey(url) && downloadController.progress[url]!.progress != 0.0) {
-      return false;
-    }
+    if (downloadController.progress.containsKey(url)) return false;
     if (!settingController.enableAutoDownloadSetting.value) return false;
-    String type = url.fileTypeLabel;
-    String savePath = '${settingController.savePath}/$type/${p.basename(url)}';
-    File file = File(savePath);
-    if (!file.existsSync()) {
-      return true;
-    }
-    int len = file.lengthSync();
-    if (file.existsSync()) {
-      if (widget.info!.fileSize != FileUtil.formatBytes(len)) return true;
-      if (widget.info!.fileSize == FileUtil.formatBytes(len)) return false;
-    }
-    return true;
+    final file = File(downloadController.destinationPath(url, settingController.savePath));
+    return !file.existsSync() || widget.info!.fileSize != FileUtil.formatBytes(file.lengthSync());
   }
 
   String get url {
-    String url;
-    if (widget.sendByUser!) {
-      url = 'http://127.0.0.1:${FileService.port}${widget.info!.filePath}';
-    } else {
-      url = widget.info!.url! + widget.info!.filePath!;
-    }
-    return url;
+    final base = widget.sendByUser! ? 'http://127.0.0.1:${FileService.port}' : widget.info!.url!;
+    // 消息里的路径还没有编码，文件名中的 #、% 也应该是路径的一部分。
+    return Uri.parse(base).replace(pathSegments: widget.info!.filePath!.split('/')).toString();
+  }
+
+  Future<void> openImage() async {
+    final path = await downloadController.downloadFile(url, settingController.savePath);
+    if (mounted && path != null) await local.FileUtil.openFile(path);
   }
 
   Future<void> download() async {
@@ -85,15 +72,13 @@ class _FileItemState extends State<FileItem> {
       return;
     }
     if (GetPlatform.isDesktop) {
-      final dir = settingController.savePath;
-      Log.e(' -> $url');
-      downloadController.downloadFile(url, dir);
+      await downloadController.downloadFile(url, settingController.savePath);
     } else {
       Directory dataDir = Directory('/sdcard/SpeedShare');
       if (!dataDir.existsSync()) {
         dataDir.createSync();
       }
-      downloadController.downloadFile(
+      await downloadController.downloadFile(
         url,
         '/sdcard/SpeedShare',
       );
@@ -112,7 +97,12 @@ class _FileItemState extends State<FileItem> {
             child: UiBubble(
               sendByUser: mine,
               padding: const EdgeInsets.all(12),
-              child: body(context),
+              child: mine || GetPlatform.isWeb
+                  ? body(context)
+                  : GetBuilder<DownloadController>(
+                      filter: (controller) => controller.getProgress(url),
+                      builder: (_) => body(context),
+                    ),
             ),
           ),
         ),
@@ -124,6 +114,8 @@ class _FileItemState extends State<FileItem> {
     final bool mine = widget.sendByUser!;
     // 展示下载进度
     final bool showProgress = !mine && !GetPlatform.isWeb;
+    final path = showProgress ? downloadController.progress[url]?.path : null;
+    final openOnDesktop = showProgress && GetPlatform.isDesktop;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -132,7 +124,11 @@ class _FileItemState extends State<FileItem> {
           children: [
             UiFileBadge(
               highlighted: mine,
-              child: getIconByExt(url, context),
+              child: getIconByExt(
+                path ?? url,
+                context,
+                onTap: openOnDesktop && path == null && url.isImageFile ? openImage : null,
+              ),
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -148,9 +144,7 @@ class _FileItemState extends State<FileItem> {
                   ),
                   const SizedBox(height: 2),
                   if (showProgress)
-                    GetBuilder<DownloadController>(
-                      builder: (_) => downloadStatus(),
-                    )
+                    downloadStatus()
                   else
                     Text(
                       widget.info!.fileSize ?? '',
@@ -161,40 +155,14 @@ class _FileItemState extends State<FileItem> {
             ),
           ],
         ),
-        if (showProgress)
-          GetBuilder<DownloadController>(
-            builder: (_) => downloadProgress(),
-          ),
-        // 别的设备发来的文件才有下载按钮
-        if (!mine) ...[
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              UiButton(
-                label: '下载',
-                icon: Icons.download_rounded,
-                variant: UiButtonVariant.soft,
-                dense: true,
-                height: 34,
-                onPressed: download,
-              ),
-              const SizedBox(width: 8),
-              UiButton(
-                label: '复制链接',
-                icon: Icons.link_rounded,
-                dense: true,
-                height: 34,
-                onPressed: () => uiCopy(url),
-              ),
-            ],
-          ),
-        ],
+        if (showProgress) downloadProgress(),
+        if (!mine) ReceivedFileActions(path: path, onDownload: download, link: url),
       ],
     );
   }
 
   Widget downloadStatus() {
-    final DownloadInfo info = downloadController.getInfo(url)!;
+    final DownloadInfo info = downloadController.getInfo(url);
     final double progress = info.progress;
     final String size = widget.info!.fileSize ?? '';
     if (progress >= 1.0) {

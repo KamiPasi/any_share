@@ -54,9 +54,6 @@ class RootView extends StatelessWidget {
                   screenWidth: MediaQuery.of(context).size.width,
                   child: Builder(
                     builder: (context) {
-                      ChatController chatController = Get.find();
-                      // TODO: Ungraceful!!!
-                      chatController.context = context;
                       final bool isDark = Get.rootController.themeMode == ThemeMode.dark;
                       // Theme 中的一些值需要跟随屏幕适配，所以不能直接配置带 MaterialApp 中
                       // Some values in Theme need to follow screen adaptation, so they cannot be directly configured with MaterialApp

@@ -1,10 +1,17 @@
+import 'package:path/path.dart' as p;
+
 extension FileTypeExt on String {
+  static const imageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'heif', 'avif', 'tif', 'tiff', 'ico', 'svg', 'apng'];
+  static const videoExtensions = ['mp4', 'm4v', 'mov', 'mkv', 'avi', 'webm', 'flv', 'wmv', 'rmvb', 'mpg', 'mpeg', '3gp'];
+
+  String get _extension => p.extension(this).toLowerCase().replaceFirst('.', '');
+
   bool get isAudioFile {
     return endsWith('.mp3') || endsWith('.flac');
   }
 
   bool get isVideoFile {
-    return endsWith('.mp4') || endsWith('.mkv') || endsWith('.mov') || endsWith(".avi") || endsWith(".wmv") || endsWith(".rmvb") || endsWith(".mpg") || endsWith(".3gp");
+    return videoExtensions.contains(_extension);
   }
 
   bool get isApkFile {
@@ -12,7 +19,7 @@ extension FileTypeExt on String {
   }
 
   bool get isImageFile {
-    return endsWith('.gif') || endsWith('.jpg') || endsWith('.jpeg') || endsWith('.png') || endsWith('.webp');
+    return imageExtensions.contains(_extension);
   }
 
   bool get isDocumentFile {

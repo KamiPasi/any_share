@@ -71,7 +71,7 @@ class _FileService {
   final Set<String> _registeredPaths = {};
 
   /// Start the HTTP server on [port]. Idempotent — only starts once.
-  Future<void> start() async {
+  Future<void> start({InternetAddress? address}) async {
     if (_server != null) {
       return;
     }
@@ -89,7 +89,7 @@ class _FileService {
     _port = rangeStart;
     while (true) {
       try {
-        _server = await io.serve(handler, InternetAddress.anyIPv6, _port);
+        _server = await io.serve(handler, address ?? InternetAddress.anyIPv6, _port);
         break;
       } catch (e) {
         Log.w('Port $_port is in use, trying another port...');
@@ -104,8 +104,8 @@ class _FileService {
 
   String _normalize(String filePath) {
     String path = filePath.replaceAll('\\', '/');
-    path = path.replaceAll(RegExp('^[A-Z]:'), '');
-    path = path.replaceAll(RegExp('^/'), '');
+    path = path.replaceFirst(RegExp('^[A-Za-z]:'), '');
+    path = path.replaceFirst(RegExp('^/+'), '');
     return path;
   }
 
@@ -118,8 +118,7 @@ class _FileService {
       return urlFor(path);
     }
 
-    final normalized = _normalize(path);
-    final urlPath = p.toUri(normalized).toString();
+    final urlPath = urlFor(path);
     final handler = createFileHandler(path, url: urlPath);
     _router.get('/$urlPath', handler);
     _registeredPaths.add(path);

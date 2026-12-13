@@ -106,7 +106,7 @@ class _ChatService {
   }
 
   /// Start the HTTP server on [port]. Idempotent — only starts once.
-  Future<void> start() async {
+  Future<void> start({InternetAddress? address}) async {
     if (_server != null) {
       return;
     }
@@ -196,7 +196,7 @@ class _ChatService {
     while (true) {
       try {
         // TODO:: Test ipv6 does contain ipv4 address or not
-        _server = await io.serve(handler, InternetAddress.anyIPv4, _port);
+        _server = await io.serve(handler, address ?? InternetAddress.anyIPv4, _port);
         break;
       } catch (e) {
         Log.w('Port $_port is in use, trying another port...');
@@ -220,9 +220,7 @@ class _ChatService {
     if (fileName.isEmpty || fileName == '.' || fileName == '..') {
       return Response.badRequest(body: 'bad filename');
     }
-    final File file = File(getSafePath('${settingController.savePath}/$fileName'));
-    // 保存目录（Windows 上默认在 exe 旁边）第一次接收文件时还不存在
-    await file.parent.create(recursive: true);
+    final File file = await createReceivedFile(p.join(settingController.savePath!, fileName));
     final int? fullLength = int.tryParse(request.headers['content-length'] ?? '');
     final DownloadInfo info = DownloadInfo();
     downloadController.progress[request.headers['blob']] = info;

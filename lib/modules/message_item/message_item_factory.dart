@@ -10,7 +10,7 @@ import 'file_item.dart';
 
 class MessageItemFactory {
   // TODO: Use extension
-  static Widget? getMessageItem(MessageBaseInfo? info, bool sendByUser, BuildContext context) {
+  static Widget? getMessageItem(MessageBaseInfo? info, bool sendByUser) {
     Widget? child;
     if (info is TextMessage) {
       child = TextMessageItem(

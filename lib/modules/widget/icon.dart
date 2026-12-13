@@ -10,13 +10,13 @@ import 'package:speed_share/common/config.dart';
 import 'package:speed_share/common/extensions/file_type_ext.dart';
 import 'package:speed_share/utils/file_util.dart';
 
-Widget getIconByExt(String path, BuildContext context) {
+Widget getIconByExt(String path, BuildContext context, {VoidCallback? onTap}) {
   final $ = context.$;
   Widget? child;
 
   if (path.isVideoFile) {
-    child = Image.asset(
-      'assets/icon/video.png',
+    child = SvgPicture.asset(
+      SvgAssets.video,
       width: $(36),
       height: $(36),
       package: Config.package,
@@ -62,37 +62,17 @@ Widget getIconByExt(String path, BuildContext context) {
     return Hero(
       tag: path,
       child: GestureDetector(
-        onTap: () {
-          FileUtil.openFile(path);
-        },
-        child: path.startsWith('http')
-            ? Image(
-                width: $(36),
-                height: $(36),
-                fit: BoxFit.cover,
-                image: ResizeImage(
-                  NetworkImage(path),
-                  width: 100,
-                ),
-              )
-            : Image(
-                image: ResizeImage(
-                  FileImage(File(path)),
-                  width: 100,
-                ),
-                width: $(36),
-                height: $(36),
-                fit: BoxFit.cover,
-                errorBuilder: (context, error, stackTrace) {
-                  // file.svg
-                  return SvgPicture.asset(
-                    SvgAssets.file,
-                    width: $(36),
-                    height: $(36),
-                    package: Config.package,
-                  );
-                },
-              ),
+        onTap: onTap ?? () => FileUtil.openFile(path),
+        child: Image(
+          image: ResizeImage(
+            path.startsWith('http') ? NetworkImage(path) : FileImage(File(path)),
+            width: 100,
+          ),
+          width: $(36),
+          height: $(36),
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => Icon(Icons.image_outlined, size: $(36)),
+        ),
       ),
     );
   }
@@ -104,9 +84,7 @@ Widget getIconByExt(String path, BuildContext context) {
     package: Config.package,
   );
   return GestureDetector(
-    onTap: () {
-      FileUtil.openFile(path);
-    },
+    onTap: onTap ?? () => FileUtil.openFile(path),
     child: child,
   );
 }

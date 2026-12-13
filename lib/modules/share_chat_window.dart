@@ -518,9 +518,14 @@ class _ShareChatV2State extends State<ShareChatV2> with SingleTickerProviderStat
         side: const BorderSide(color: AppUi.border),
       ),
       child: InkWell(
-        onTap: () {
+        onTap: () async {
           menuAnim.reverse();
-          Future.delayed(const Duration(milliseconds: 100), action);
+          try {
+            await action();
+          } catch (e) {
+            Log.e('发送$label失败：$e');
+            showToast('发送$label失败，请检查文件是否可读后重试');
+          }
         },
         child: SizedBox(
           width: 84,
@@ -542,28 +547,24 @@ class _ShareChatV2State extends State<ShareChatV2> with SingleTickerProviderStat
   }
 
   Future<void> pickImages() async {
-    final ImagePicker picker = ImagePicker();
-    final List<XFile> photos = await picker.pickMultiImage();
-    for (var photo in photos) {
-      chatController.sendFileMessageByPath(photo.path);
+    if (GetPlatform.isDesktop || GetPlatform.isWeb) {
+      return pickFiles(type: const XTypeGroup(label: '图片', extensions: FileTypeExt.imageExtensions));
     }
+    await chatController.sendFileMessageByXFiles(await ImagePicker().pickMultiImage());
   }
 
   Future<void> pickVideos() async {
-    final ImagePicker picker = ImagePicker();
-    final List<XFile> videos = await picker.pickMultiVideo();
-    for (var video in videos) {
-      chatController.sendFileMessageByPath(video.path);
+    if (GetPlatform.isDesktop || GetPlatform.isWeb) {
+      return pickFiles(type: const XTypeGroup(label: '视频', extensions: FileTypeExt.videoExtensions));
     }
+    await chatController.sendFileMessageByXFiles(await ImagePicker().pickMultiVideo());
   }
 
-  Future<void> pickFiles() async {
+  Future<void> pickFiles({XTypeGroup? type}) async {
     if (GetPlatform.isDesktop || GetPlatform.isWeb) {
-      List<XFile>? files = await getFilesForDesktopAndWeb();
-      if (files == null) {
-        return;
-      }
-      chatController.sendFileMessageByXFiles(files);
+      final files = await openFiles(acceptedTypeGroups: [if (type != null) type]);
+      if (files.isEmpty) return;
+      await chatController.sendFileMessageByXFiles(files);
     } else if (GetPlatform.isAndroid) {
       // 选择文件路径
       List<String?> filePaths = await getFilesPathsForAndroid(true);
@@ -576,7 +577,7 @@ class _ShareChatV2State extends State<ShareChatV2> with SingleTickerProviderStat
         if (filePath == null) {
           return;
         }
-        chatController.sendFileMessageByPath(filePath);
+        await chatController.sendFileMessageByPath(filePath);
       }
     }
   }
@@ -592,7 +593,7 @@ class _ShareChatV2State extends State<ShareChatV2> with SingleTickerProviderStat
     if (dirPath == null) {
       return;
     }
-    chatController.sendDirMessageByPath(dirPath);
+    await chatController.sendDirMessageByPath(dirPath);
   }
 }
 

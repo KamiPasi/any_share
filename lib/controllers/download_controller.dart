@@ -5,7 +5,6 @@ import 'package:global_repository/global_repository.dart';
 import 'package:path/path.dart';
 
 import 'package:speed_share/common/common.dart';
-import 'package:speed_share/generated/l10n.dart';
 import 'package:speed_share/services/dio_service.dart';
 import 'package:speed_share/utils/utils.dart' hide FileUtil;
 import 'controllers.dart';
@@ -15,7 +14,7 @@ class DownloadInfo {
   String? speed = '0';
   int count = 0;
 
-  /// 收完之后文件存在哪儿，目前只有浏览器上传的文件会填
+  /// 只在文件写入完成后记录，包含分类目录和同名文件的实际后缀。
   String? path;
 }
 
@@ -23,21 +22,12 @@ class DownloadInfo {
 class DownloadController extends GetxController {
   /// key是url，value是进度
   Map<String?, DownloadInfo> progress = {};
+  final Map<String, Future<String?>> _pending = {};
   SettingController settingController = Get.find();
 
-  double getProgress(String? url) {
-    if (progress.containsKey(url)) {
-      return progress[url]!.progress;
-    }
-    return 0;
-  }
+  double getProgress(String? url) => progress[url]?.progress ?? 0;
 
-  DownloadInfo? getInfo(String? url) {
-    if (progress.containsKey(url)) {
-      return progress[url];
-    }
-    return DownloadInfo();
-  }
+  DownloadInfo getInfo(String? url) => progress[url] ?? DownloadInfo();
 
   // 计算网速
   Future<Timer> computeNetSpeed(DownloadInfo info) async {
@@ -55,47 +45,54 @@ class DownloadController extends GetxController {
     return timer;
   }
 
-  @override
-  void onClose() {}
-  Future<void> downloadFile(String url, String? dir) async {
-    if (progress.containsKey(url) && progress[url]!.progress != 0.0) {
-      showToast(l10n.fileIsDownloading);
-      return;
-    }
-    if (progress.containsKey(url) && progress[url]!.progress == 1.0) {
-      showToast(l10n.fileDownloadSuccess);
-      return;
-    }
-    DownloadInfo info = DownloadInfo();
+  // 点击图片时复用已完成或正在进行的下载，避免和自动下载重复写入。
+  Future<String?> downloadFile(String url, String? dir) {
+    final path = progress[url]?.path;
+    if (path != null) return Future.value(path);
+    return _pending.putIfAbsent(url, () => _download(url, dir));
+  }
+
+  Future<String?> _download(String url, String? dir) async {
+    final info = DownloadInfo();
     progress[url] = info;
-    String savePath = getSavePath(url, dir);
-    Timer timer = await computeNetSpeed(info);
+    final timer = await computeNetSpeed(info);
     try {
+      final destination = destinationPath(url, dir);
+      late final String savePath;
       await DioClient.download(
         '$url?download=true',
-        savePath,
+        // 收到成功响应再创建文件，网络请求失败时不会留下空文件。
+        (_) async {
+          savePath = (await createReceivedFile(destination)).path;
+          return savePath;
+        },
         onReceiveProgress: (count, total) {
           info.count = count;
-          info.progress = count / total;
+          if (total > 0) info.progress = (count / total).clamp(0.0, 0.99);
           update();
         },
       );
+      info.path = savePath;
+      info.progress = 1.0;
+      return savePath;
     } catch (e) {
+      progress.remove(url);
       showToast(e.toString());
+      return null;
+    } finally {
+      _pending.remove(url);
+      timer.cancel();
+      update();
     }
-    timer.cancel();
-    update();
   }
 
-  String getSavePath(String url, String? dir) {
-    if (!settingController.enableFileClassify) {
-      // 未开启文件分类
-      String savePath = '$dir/${basename(url)}';
-      return getSafePath(savePath);
+  String destinationPath(String url, String? dir) {
+    if (dir == null || dir.isEmpty) throw StateError('请先设置下载目录');
+    final name = Uri.parse(url).pathSegments.last;
+    if (name.isEmpty || name == '.' || name == '..' || name.contains('/') || name.contains('\\') || isAbsolute(name)) {
+      throw const FormatException('无效的文件名');
     }
-    // 开启文件分类
-    String type = url.fileTypeLabel;
-    String savePath = '$dir/$type/${basename(url)}';
-    return getSafePath(savePath);
+    final folder = settingController.enableFileClassify ? join(dir, name.fileTypeLabel) : dir;
+    return join(folder, name);
   }
 }

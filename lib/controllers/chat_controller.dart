@@ -38,10 +38,6 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   List<Map<String, dynamic>> messageCache = [];
   // 给网页端用的，浏览器轮询 /message 从这里取
   final WebMessageHub webHub = WebMessageHub();
-  // 用来屏幕适配
-  // for screen adaptation
-  // TODO: Bad code!!!
-  late BuildContext context;
   // 输入框用到的焦点
   List<Widget?> backup = [];
 
@@ -142,7 +138,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   void sendTextMessage(String content) {
     TextMessage info = TextMessage(content: content, deviceName: deviceController.deviceName);
     sendMessage(info);
-    messageItems.add(MessageItemFactory.getMessageItem(info, true, context));
+    messageItems.add(MessageItemFactory.getMessageItem(info, true));
     scrollController.scrollToEnd();
     update();
   }
@@ -151,22 +147,12 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   // send a file message base file path
   // TODO: 如果是一次性发出多个文件，消息列表没必要全分隔开
   Future<void> sendFileMessageByPath(String filePath) async {
-    FileService.addFile(filePath);
-    // 替换windows的路径分隔符
-    filePath = filePath.replaceAll('\\', '/');
-    // 读取文件大小
-    int size = await File(filePath).length();
-    // 替换windows盘符
-    filePath = filePath.replaceAll(RegExp('^[A-Z]:'), '');
-    p.Context pathContext;
-    if (GetPlatform.isWindows) {
-      pathContext = p.windows;
-    } else {
-      pathContext = p.posix;
-    }
+    final size = await File(filePath).length();
+    final route = await FileService.addFile(filePath);
     final FileMessage sendFileInfo = FileMessage(
-      filePath: filePath,
-      fileName: pathContext.basename(filePath),
+      // 沿用未编码的消息格式，路径与文件服务实际注册的路由保持一致。
+      filePath: '/${Uri.decodeComponent(route)}',
+      fileName: p.basename(filePath),
       fileSize: FileUtil.formatBytes(size),
       addrs: deviceController.addrs,
       port: FileService.port,
@@ -175,7 +161,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     // 发送消息
     sendMessage(sendFileInfo);
     // 将消息添加到本地列表
-    messageItems.add(MessageItemFactory.getMessageItem(sendFileInfo, true, context));
+    messageItems.add(MessageItemFactory.getMessageItem(sendFileInfo, true));
     scrollController.scrollToEnd();
     update();
   }
@@ -202,18 +188,13 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         // socket.send(sendFileInfo.toString());
         sendMessage(sendFileInfo);
         // 将消息添加到本地列表
-        messageItems.add(MessageItemFactory.getMessageItem(sendFileInfo, true, context));
+        messageItems.add(MessageItemFactory.getMessageItem(sendFileInfo, true));
         scrollController.scrollToEnd();
         update();
       }
     } else {
       for (XFile xFile in files) {
-        Log.d('-' * 10);
-        Log.d('xFile.path -> ${xFile.path}');
-        Log.d('xFile.name -> ${xFile.name}');
-        Log.d('xFile.length -> ${await xFile.length()}');
-        Log.d('-' * 10);
-        sendFileMessageByPath(xFile.path);
+        await sendFileMessageByPath(xFile.path);
       }
     }
   }
@@ -231,7 +212,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     // 发送消息
     sendMessage(dirMessage);
     // 将消息添加到本地列表
-    messageItems.add(MessageItemFactory.getMessageItem(dirMessage, true, context));
+    messageItems.add(MessageItemFactory.getMessageItem(dirMessage, true));
     scrollController.scrollToEnd();
     update();
     // TODO 这个功能难用
@@ -369,13 +350,13 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         if (dirPartMessage.stat == 'complete') {
           Log.i('完成发送');
           dirMsgMap[dirPartMessage.partOf]!.canDownload = true;
-          children[dirItemMap[dirPartMessage.partOf]!] = MessageItemFactory.getMessageItem(dirMsgMap[dirPartMessage.partOf], false, context);
+          children[dirItemMap[dirPartMessage.partOf]!] = MessageItemFactory.getMessageItem(dirMsgMap[dirPartMessage.partOf], false);
           update();
         } else {
           // 下面这行是不断重置文件夹的大小
           dirMsgMap[dirPartMessage.partOf]!.fullSize = dirMsgMap[dirPartMessage.partOf]!.fullSize! + (dirPartMessage.size ?? 0);
           dirMsgMap[dirPartMessage.partOf]!.paths!.add(dirPartMessage.path);
-          children[dirItemMap[dirPartMessage.partOf]!] = MessageItemFactory.getMessageItem(dirMsgMap[dirPartMessage.partOf], false, context);
+          children[dirItemMap[dirPartMessage.partOf]!] = MessageItemFactory.getMessageItem(dirMsgMap[dirPartMessage.partOf], false);
           update();
         }
         return;
@@ -397,7 +378,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       default:
     }
     // 往聊天列表中添加一条消息
-    Widget? item = MessageItemFactory.getMessageItem(info, false, context);
+    Widget? item = MessageItemFactory.getMessageItem(info, false);
     Log.w(info);
     if (item != null) {
       children.add(item);

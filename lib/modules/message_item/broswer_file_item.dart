@@ -10,6 +10,7 @@ import 'package:speed_share/modules/widget/icon.dart';
 import 'package:speed_share/themes/app_ui.dart';
 import 'package:speed_share/widgets/ui_kit.dart';
 import 'package:speed_share/utils/utils.dart';
+import 'received_file_actions.dart';
 
 class BroswerFileItem extends StatefulWidget {
   /// 消息model
@@ -29,31 +30,8 @@ class BroswerFileItem extends StatefulWidget {
 
 class _BroswerFileItemState extends State<BroswerFileItem> {
   ChatController chatController = Get.find();
-  SettingController settingController = Get.find();
   DownloadController downloadController = Get.find();
-  BrowserFileMessage? info;
-
-  DateTime? startTime;
-  bool isStarted = false;
-  // 执行下载文件
-
-  @override
-  void initState() {
-    super.initState();
-    info = widget.info;
-  }
-
-  Offset? offset;
-
-  String? get url {
-    String? url;
-    if (widget.sendByUser!) {
-      url = widget.info!.blob;
-    } else {
-      url = widget.info!.blob;
-    }
-    return url;
-  }
+  String? get url => widget.info!.blob;
 
   // 让浏览器把文件传上来，传完才能下载
   void requestUpload() {
@@ -76,7 +54,12 @@ class _BroswerFileItemState extends State<BroswerFileItem> {
             child: UiBubble(
               sendByUser: mine,
               padding: const EdgeInsets.all(12),
-              child: body(context),
+              child: mine
+                  ? body(context)
+                  : GetBuilder<DownloadController>(
+                      filter: (controller) => controller.getProgress(url),
+                      builder: (_) => body(context),
+                    ),
             ),
           ),
         ),
@@ -112,9 +95,7 @@ class _BroswerFileItemState extends State<BroswerFileItem> {
                   ),
                   const SizedBox(height: 2),
                   if (showProgress)
-                    GetBuilder<DownloadController>(
-                      builder: (_) => downloadStatus(),
-                    )
+                    downloadStatus()
                   else
                     Text(
                       widget.info!.fileSize ?? '',
@@ -125,52 +106,24 @@ class _BroswerFileItemState extends State<BroswerFileItem> {
             ),
           ],
         ),
-        if (showProgress)
-          GetBuilder<DownloadController>(
-            builder: (_) => downloadProgress(),
-          ),
-        if (!mine)
-          GetBuilder<DownloadController>(
-            builder: (_) => actions(),
-          ),
+        if (showProgress) downloadProgress(),
+        if (!mine) actions(),
       ],
     );
   }
 
   // 新网页端选完文件就直接上传，旧网页端要这边点「下载」才开始传
   Widget actions() {
-    final DownloadInfo info = downloadController.getInfo(url)!;
-    final Widget button;
-    if (info.progress >= 1.0 && info.path != null) {
-      button = UiButton(
-        label: '打开',
-        icon: Icons.open_in_new_rounded,
-        variant: UiButtonVariant.soft,
-        dense: true,
-        height: 34,
-        onPressed: () => FileUtil.openFile(info.path!),
-      );
-    } else if (info.progress > 0) {
+    final DownloadInfo info = downloadController.getInfo(url);
+    if (info.path == null && info.progress > 0) {
       // 正在接收，进度条在上面
       return const SizedBox.shrink();
-    } else {
-      button = UiButton(
-        label: '下载',
-        icon: Icons.download_rounded,
-        variant: UiButtonVariant.soft,
-        dense: true,
-        height: 34,
-        onPressed: requestUpload,
-      );
     }
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Row(children: [button]),
-    );
+    return ReceivedFileActions(path: info.path, onDownload: requestUpload);
   }
 
   Widget downloadStatus() {
-    final DownloadInfo info = downloadController.getInfo(url)!;
+    final DownloadInfo info = downloadController.getInfo(url);
     final double progress = info.progress;
     final String size = widget.info!.fileSize ?? '';
     if (progress >= 1.0) {
@@ -240,7 +193,12 @@ class _BroswerFileItemState extends State<BroswerFileItem> {
         ),
       );
     }
-    // 传入文件名，已展示对应的图标
-    return getIconByExt(widget.info!.fileName!, context);
+    final path = downloadController.progress[url]?.path;
+    if (path != null) return getIconByExt(path, context);
+    // 上传结束前只有文件名，不能用它读取本机文件。
+    if (widget.info!.fileName!.isImageFile) {
+      return const Icon(Icons.image_outlined);
+    }
+    return getIconByExt(widget.info!.fileName!, context, onTap: requestUpload);
   }
 }
