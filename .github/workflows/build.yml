@@ -30,6 +30,23 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      # Flutter's included Gradle build resolves its plugins independently of android/settings.gradle.
+      - name: Resolve Flutter's Kotlin dependencies from Maven Central
+        run: |
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_dir"
+          cat > "$init_dir/flutter-repositories.gradle" <<'EOF'
+          gradle.beforeSettings { settings ->
+              def flutterBuild = new File(System.getenv('FLUTTER_ROOT'), 'packages/flutter_tools/gradle')
+              if (settings.settingsDir.canonicalFile == flutterBuild.canonicalFile) {
+                  settings.pluginManagement.repositories {
+                      mavenCentral()
+                      gradlePluginPortal()
+                  }
+              }
+          }
+          EOF
+
       - name: Build APK
         run: flutter build apk --release --split-per-abi
 
