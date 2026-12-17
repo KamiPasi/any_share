@@ -47,8 +47,50 @@ jobs:
           }
           EOF
 
+      # Signs every build with the same release key, so a new APK installs over the previous one.
+      # Without the secrets (e.g. in a fork) no key.properties is written and android/signing.gradle
+      # falls back to a debug key that the runner generates anew for each build.
+      - name: Configure release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64$ANDROID_KEYSTORE_PASSWORD$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" ]; then
+            echo "::warning::No release signing secrets: the APK is signed with a one-off debug key and cannot update an installed build"
+            exit 0
+          fi
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is missing: set all four release signing secrets or none of them"
+              exit 1
+            fi
+          done
+          keystore="$RUNNER_TEMP/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          {
+            printf 'KEYSTORE_FILE=%s\n' "$keystore"
+            printf 'KEYSTORE_PASSWORD=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'KEY_ALIAS=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'KEY_PASSWORD=%s\n' "$ANDROID_KEY_PASSWORD"
+          } > android/key.properties
+
       - name: Build APK
         run: flutter build apk --release --split-per-abi
+
+      - name: Show APK signing certificates
+        shell: bash
+        run: |
+          apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          {
+            echo '```'
+            for apk in build/app/outputs/flutter-apk/*.apk; do
+              echo "${apk##*/}"
+              "$apksigner" verify --print-certs "$apk"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
