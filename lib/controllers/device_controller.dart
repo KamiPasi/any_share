@@ -1,14 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
-import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:get/get.dart' hide Response;
 import 'package:global_repository/global_repository.dart';
 
 import 'package:speed_share/common/common.dart';
 import 'package:speed_share/controllers/controllers.dart';
 import 'package:speed_share/models/history.dart';
+import 'package:speed_share/models/join_message.dart';
 import 'package:speed_share/services/dio_service.dart';
 import 'package:speed_share/utils/lan_address.dart';
 
@@ -58,6 +60,15 @@ class DeviceController extends GetxController {
   late final DeviceType deviceType;
   late List<String> addrs;
 
+  /// 本次启动的标识，每次启动都不一样，放在连接消息里。别的设备看到它变了，就知道本机重启过、
+  /// 之前的消息都没了，会把它们发过的消息补发过来
+  final String sessionId = _newSessionId();
+
+  static String _newSessionId() {
+    final int random = Random().nextInt(0x7fffffff);
+    return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-${random.toRadixString(36)}';
+  }
+
   Future<void> init() async {
     uniqueKey = await UniqueUtil.getUniqueKey();
     deviceName = await UniqueUtil.getDevicesId();
@@ -104,9 +115,21 @@ class DeviceController extends GetxController {
   static const Duration browserOfflineAfter = Duration(seconds: 10);
   static const Duration browserRemoveAfter = Duration(minutes: 2);
 
+  /// 检测设备在不在线时，连接最多等多久，连不上就算离线，见 [probeChatServer]
+  @visibleForTesting
+  Duration connectTimeout = const Duration(seconds: 5);
+
+  /// 连上之后最多等多久回应，等不到就不改在线状态，下一轮再试。手机上的速享在后台被冻结时，
+  /// 每次检测的连接都会排在它的队列里，等久一点少占几个位置
+  @visibleForTesting
+  Duration responseTimeout = const Duration(seconds: 30);
+
+  /// 正在 ping 的设备。上一次还没结果就不再发，免得每 2 秒堆一个请求
+  final Set<Device> _pinging = {};
+
   void checkConnectStat() {
-    Timer.periodic(const Duration(seconds: 2), (timer) async {
-      // 循环里有 await，期间可能有设备加进来，所以遍历一份拷贝
+    Timer.periodic(const Duration(seconds: 2), (timer) {
+      // 期间可能有设备加进来或者被删掉，所以遍历一份拷贝
       for (Device device in List.of(connectDevice)) {
         if (device.deviceType == DeviceType.browser) {
           // 浏览器没有服务器可以 ping，按它最近一次来取消息的时间算在不在线
@@ -120,19 +143,36 @@ class DeviceController extends GetxController {
           }
           continue;
         }
-        try {
-          Response response = await Dio().get('${device.url}:${device.messagePort}/ping');
-          Log.d('checkConnectStat response.data : ${response.data}');
-          device.isAlive = true;
-          update();
-        } catch (e) {
-          device.isAlive = false;
-          device.sendedHistoryMessage = false;
-          device.sendedJoinMessage = false;
-          update();
-        }
+        _checkAlive(device);
       }
     });
+  }
+
+  @visibleForTesting
+  Future<void> checkAlive(Device device) => _checkAlive(device);
+
+  Future<void> _checkAlive(Device device) async {
+    if (!_pinging.add(device)) {
+      return;
+    }
+    try {
+      final String endpoint = device.endpoint;
+      final bool? alive = await probeChatServer(endpoint, connectTimeout: connectTimeout, responseTimeout: responseTimeout);
+      // 连上了却没回应，不改在线状态，原因见 [probeChatServer]
+      if (alive == null) {
+        return;
+      }
+      // ping 期间对方重新连进来、换了地址或端口，这次的结果就不算数了
+      if (device.endpoint != endpoint) {
+        return;
+      }
+      if (device.isAlive != alive) {
+        device.isAlive = alive;
+        update();
+      }
+    } finally {
+      _pinging.remove(device);
+    }
   }
 
   String historyPath = GetPlatform.isWeb ? '' : '${RuntimeEnvir.filesPath}/history';
@@ -157,6 +197,25 @@ class DeviceController extends GetxController {
       }
     }
     return devices;
+  }
+
+  /// 收到别的设备的连接消息、确认 [url] 连得上之后登记它，见 [registerJoinedDevice]
+  JoinRegistration registerJoin(JoinMessage message, String url) {
+    final JoinRegistration registration = registerJoinedDevice(
+      connectDevice,
+      id: message.deviceId!,
+      url: url,
+      messagePort: message.messagePort,
+      deviceName: message.deviceName,
+      deviceType: message.deviceType,
+      sessionId: message.sessionId,
+    );
+    if (!GetPlatform.isWeb) {
+      appendHistory(message.deviceName, registration.device.endpoint, message.deviceId);
+    }
+    Log.i('registerJoin -> ${registration.device} new:${registration.isNew} restarted:${registration.restarted}');
+    update();
+    return registration;
   }
 
   void onDeviceConnect(Device device) {
@@ -205,6 +264,10 @@ class DeviceController extends GetxController {
       historys.datas!.add(history);
     } else {
       HistoryMessage exist = historys.datas!.firstWhere((element) => element.id == history.id);
+      // 每次收到连接消息都会走到这里，地址没变就不用重写文件
+      if (exist.url == url) {
+        return;
+      }
       exist.url = url;
     }
     syncHistoryToLocal();
@@ -231,16 +294,21 @@ class DeviceController extends GetxController {
   // }
 
   void sendToAll(Map<String, dynamic> data) async {
+    // 一个地址和端口上只会有一台设备，万一列表里有重复的记录，也只发一遍，免得对方收到两条
+    final Set<String> sent = {};
     for (Device device in availableDevices()) {
       // 浏览器自己来取消息，不能往它那儿发
       if (device.deviceType == DeviceType.browser) {
+        continue;
+      }
+      if (!sent.add(device.endpoint)) {
         continue;
       }
       send(data, device);
     }
   }
 
-  void send(Map<String, dynamic> data, Device device) async {
+  Future<void> send(Map<String, dynamic> data, Device device) async {
     try {
       await DioClient.post('${device.url}:${device.messagePort}', data: data);
     } catch (e) {
@@ -265,5 +333,38 @@ class DeviceController extends GetxController {
     historys.datas?.clear();
     update();
     syncHistoryToLocal();
+  }
+}
+
+/// 检测 [endpoint]（如 http://192.168.1.5:12000）上的聊天服务还在不在。
+///
+/// - 回了 /ping：在线，返回 true
+/// - [connectTimeout] 内连不上（端口没开、地址不通）或者回了错误：离线，返回 false
+/// - 连上了但 [responseTimeout] 内没回应：说不准，返回 null。手机上的速享退到后台一分钟左右
+///   会被系统冻结，这时系统照样接受连接，发过去的消息等速享回到前台再处理，
+///   不能因此就当它离线、不再给它发消息
+Future<bool?> probeChatServer(
+  String endpoint, {
+  Duration connectTimeout = const Duration(seconds: 5),
+  Duration responseTimeout = const Duration(seconds: 30),
+}) async {
+  final HttpClient client = HttpClient()..connectionTimeout = connectTimeout;
+  try {
+    final HttpClientRequest request;
+    try {
+      request = await client.getUrl(Uri.parse('$endpoint/ping'));
+    } catch (_) {
+      return false;
+    }
+    try {
+      final HttpClientResponse response = await request.close().timeout(responseTimeout);
+      return response.statusCode == HttpStatus.ok;
+    } on TimeoutException {
+      return null;
+    } catch (_) {
+      return false;
+    }
+  } finally {
+    client.close(force: true);
   }
 }

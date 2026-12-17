@@ -194,6 +194,18 @@ public class MainActivity extends FlutterActivity {
         }
     }
 
+    /**
+     * 首页按返回键时，Flutter 默认会结束这个 Activity，FlutterEngine 跟着销毁，但进程还在，
+     * Dart 里开的聊天服务、文件服务的端口不会释放：别的设备连上来没人应答，以为手机一直在线；
+     * 再打开时又跑一遍 main，换一个端口重新开服务，连接断了，之前的消息也没了。
+     * 改成和按 Home 键一样退到后台，引擎和连接都保留。
+     */
+    @Override
+    public boolean popSystemNavigator() {
+        moveTaskToBack(true);
+        return true;
+    }
+
     @Override
     protected void onNewIntent(@NonNull Intent intent) {
         super.onNewIntent(intent);

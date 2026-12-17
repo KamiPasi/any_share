@@ -17,7 +17,9 @@ JoinMessage _$JoinMessageFromJson(Map<String, dynamic> json) =>
           ?.map((e) => e as String?)
           .toList()
       ..messagePort = (json['messagePort'] as num?)?.toInt()
-      ..filePort = (json['filePort'] as num?)?.toInt();
+      ..filePort = (json['filePort'] as num?)?.toInt()
+      ..sessionId = json['sessionId'] as String?
+      ..reply = json['reply'] as bool?;
 
 Map<String, dynamic> _$JoinMessageToJson(JoinMessage instance) =>
     <String, dynamic>{
@@ -28,4 +30,6 @@ Map<String, dynamic> _$JoinMessageToJson(JoinMessage instance) =>
       'addrs': instance.addrs,
       'messagePort': instance.messagePort,
       'filePort': instance.filePort,
+      'sessionId': instance.sessionId,
+      'reply': instance.reply,
     };

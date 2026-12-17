@@ -233,8 +233,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     });
   }
 
-  Future<void> sendJoinMessageByUrl(String url) async {
-    Log.i('sendJoinMessage : $url');
+  /// 给 [url] 发连接消息。[reply] 表示这是对别的设备连接消息的回复，对方收到后不会再回
+  Future<void> sendJoinMessageByUrl(String url, {bool reply = false}) async {
+    Log.i('sendJoinMessage : $url reply:$reply');
     JoinMessage message = JoinMessage();
     message.deviceName = deviceController.deviceName;
     message.deviceId = deviceController.uniqueKey;
@@ -242,6 +243,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     message.deviceType = deviceController.deviceType;
     message.filePort = FileService.port;
     message.messagePort = ChatService.port;
+    message.sessionId = deviceController.sessionId;
+    message.reply = reply;
     bool allFail = true;
     try {
       Response res = await DioClient.post(
@@ -257,8 +260,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   }
 
   Future<void> sendHistoryMessages(Device device) async {
-    for (Map<String, dynamic> data in messageCache) {
-      deviceController.send(data, device);
+    // 一条发完再发下一条，对方按原来的顺序显示
+    for (Map<String, dynamic> data in List.of(messageCache)) {
+      await deviceController.send(data, device);
     }
   }
 
@@ -283,56 +287,41 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       case JoinMessage:
         JoinMessage joinMessage = info as JoinMessage;
         // 浏览器连不回去，它在不在线看它有没有来取消息（DeviceController.onBrowserPoll）
-        if (info.deviceType == DeviceType.browser) {
+        if (info.deviceType == DeviceType.browser || info.deviceId == null) {
           return;
         }
-        // 当连接设备不是本机的时候
-        if (info.deviceId != deviceController.uniqueKey) {
-          Log.i('current uniqueKey -> ${deviceController.uniqueKey}');
-          // 这个不带端口，主要是为了筛选IP
-          String? urlPrefix = await getCorrectUrlWithAddressAndPort(joinMessage.addrs ?? [], joinMessage.messagePort);
-          Log.i('计算结果:$urlPrefix');
-          if (urlPrefix == null) {
-            return;
-          }
-          try {
-            // 会先尝试去找是否已经被记录了
-            // will try to find object first
-            // 连接消息，导致 A 的连接列表不再有 B
-            Device device = deviceController.availableDevices().firstWhere((element) => element.id == info.deviceId);
-            Log.i('Find device in connectDevice list -> ${device.url}');
-            if (!device.sendedHistoryMessage) {
-              sendJoinMessageByUrl('$urlPrefix:${joinMessage.messagePort}');
-              device.sendedHistoryMessage = true;
-            }
-            if (!device.sendedHistoryMessage) {
-              sendHistoryMessages(device);
-              device.sendedHistoryMessage = true;
-            }
-          } catch (e) {
-            Device device = Device(
-              info.deviceId,
-              deviceName: info.deviceName,
-              deviceType: info.deviceType,
-              url: urlPrefix,
-              messagePort: joinMessage.messagePort,
-            );
-            sendJoinMessageByUrl('$urlPrefix:${joinMessage.messagePort}');
-            sendHistoryMessages(device);
-            deviceController.onDeviceConnect(device);
-          }
+        Log.i('current uniqueKey -> ${deviceController.uniqueKey}');
+        // 这个不带端口，主要是为了筛选IP
+        String? urlPrefix = await getCorrectUrlWithAddressAndPort(joinMessage.addrs ?? [], joinMessage.messagePort);
+        Log.i('计算结果:$urlPrefix');
+        if (urlPrefix == null) {
           return;
         }
-        break;
+        final JoinRegistration registration = deviceController.registerJoin(joinMessage, urlPrefix);
+        // 对方发来的不是回复（它刚启动、刚发现本机，或者手动连过来），都要回一条，它才会把本机加进设备列表。
+        // 以前只在本机觉得还没回过时才回：对方重启得快，或者重启前的端口还被占着，本机察觉不到，
+        // 就再也不回了，对方一直连不上
+        if (joinMessage.reply != true) {
+          await sendJoinMessageByUrl('$urlPrefix:${joinMessage.messagePort}', reply: true);
+        }
+        // 先回连接消息再补发，对方先知道本机是谁
+        if (registration.needsHistory) {
+          await sendHistoryMessages(registration.device);
+        }
+        return;
       case FileMessage:
         FileMessage fileMessage = info as FileMessage;
-        // TODO: 这里不能根据设备列表来计算 url，应该直接用 head 请求来计算，不然因为一些原因，当前设备列表没有目标设备了
         // 文件消息，需要先计算出正确的下载地址
         // File Message need to calculate the correct download url first
-        // Get device first
-        Device device = deviceController.connectDevice.firstWhere((element) => element.id == fileMessage.deviceId);
-        Log.i('Find device in connectDevice list -> ${device.url}');
-        fileMessage.url = '${device.url}:${fileMessage.port}';
+        // 对方刚连上时补发的文件消息可能比它的连接消息先处理完，这时列表里还没有对方，就直接探测消息里的地址
+        final int index = deviceController.connectDevice.indexWhere((element) => element.id == fileMessage.deviceId);
+        String? urlPrefix = index >= 0 ? deviceController.connectDevice[index].url : null;
+        urlPrefix ??= await getCorrectUrlWithAddressAndPort(fileMessage.addrs ?? [], fileMessage.port);
+        if (urlPrefix == null) {
+          Log.w('No reachable address for file message ${fileMessage.fileName}');
+          return;
+        }
+        fileMessage.url = '$urlPrefix:${fileMessage.port}';
         Log.i('fileMessage url -> ${fileMessage.url}');
         break;
       case DirMessage:
