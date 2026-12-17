@@ -60,7 +60,8 @@ class _FileItemState extends State<FileItem> {
     return Uri.parse(base).replace(pathSegments: widget.info!.filePath!.split('/')).toString();
   }
 
-  Future<void> openImage() async {
+  /// 先保存到本机再打开，重复点击会复用同一次下载。
+  Future<void> downloadAndOpen() async {
     final path = await downloadController.downloadFile(url, settingController.savePath);
     if (mounted && path != null) await local.FileUtil.openFile(path);
   }
@@ -71,18 +72,8 @@ class _FileItemState extends State<FileItem> {
       await canLaunchUrlString(url) ? await launchUrlString('$url?download=true') : throw 'Could not launch $url';
       return;
     }
-    if (GetPlatform.isDesktop) {
-      await downloadController.downloadFile(url, settingController.savePath);
-    } else {
-      Directory dataDir = Directory('/sdcard/SpeedShare');
-      if (!dataDir.existsSync()) {
-        dataDir.createSync();
-      }
-      await downloadController.downloadFile(
-        url,
-        '/sdcard/SpeedShare',
-      );
-    }
+    // 和自动下载一样存到设置里的下载目录，目录不存在时由下载过程创建，失败会提示。
+    await downloadController.downloadFile(url, settingController.savePath);
   }
 
   @override
@@ -115,7 +106,12 @@ class _FileItemState extends State<FileItem> {
     // 展示下载进度
     final bool showProgress = !mine && !GetPlatform.isWeb;
     final path = showProgress ? downloadController.progress[url]?.path : null;
-    final openOnDesktop = showProgress && GetPlatform.isDesktop;
+    // 还没下载时，桌面端点图片、手机端点文档等文件，先保存到本机再打开；
+    // 手机端的图片和视频仍然直接在线预览。
+    final openAfterDownload =
+        showProgress &&
+        path == null &&
+        (GetPlatform.isDesktop ? url.isImageFile : !url.isImageFile && !url.isVideoFile);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -127,7 +123,7 @@ class _FileItemState extends State<FileItem> {
               child: getIconByExt(
                 path ?? url,
                 context,
-                onTap: openOnDesktop && path == null && url.isImageFile ? openImage : null,
+                onTap: openAfterDownload ? downloadAndOpen : null,
               ),
             ),
             const SizedBox(width: 12),
