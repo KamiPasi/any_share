@@ -3,7 +3,7 @@ import 'package:speed_share/common/device_type.dart';
 
 /// 登记一台发来连接消息的设备的结果
 class JoinRegistration {
-  const JoinRegistration(this.device, {required this.isNew, required this.restarted});
+  const JoinRegistration(this.device, {required this.isNew, required this.restarted, this.wasOffline = false});
 
   /// 设备列表里这台设备的记录
   final Device device;
@@ -13,6 +13,9 @@ class JoinRegistration {
 
   /// 之前有它的记录，但它重启过，重启前的消息它那边都没了
   final bool restarted;
+
+  /// 之前有它的记录，但已经掉线了。没重启的话，掉线期间的消息它没收到
+  final bool wasOffline;
 
   /// 要不要把本机发过的消息补发给它。设备第一次连进来时会收到其他设备之前发过的消息，
   /// 重启后再连进来也一样
@@ -55,6 +58,7 @@ JoinRegistration registerJoinedDevice(
     return JoinRegistration(device, isNew: true, restarted: false);
   }
   final Device device = devices[index];
+  final bool wasOffline = !device.isAlive;
   final bool restarted;
   if (sessionId != null) {
     restarted = sessionId != device.sessionId;
@@ -69,5 +73,5 @@ JoinRegistration registerJoinedDevice(
     ..messagePort = messagePort
     ..sessionId = sessionId
     ..isAlive = true;
-  return JoinRegistration(device, isNew: false, restarted: restarted);
+  return JoinRegistration(device, isNew: false, restarted: restarted, wasOffline: wasOffline);
 }

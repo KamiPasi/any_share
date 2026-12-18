@@ -169,6 +169,11 @@ class DeviceController extends GetxController {
       if (device.isAlive != alive) {
         device.isAlive = alive;
         update();
+        // 掉线后又连上了：它没重开，不会再发连接消息过来，掉线期间的消息要补给它。
+        // 新版本的设备能按 msgId 去重，补发全部记录；旧版本不能去重，不补发
+        if (alive && device.sessionId != null) {
+          chatController.replayHistory(device);
+        }
       }
     } finally {
       _pinging.remove(device);
@@ -308,11 +313,14 @@ class DeviceController extends GetxController {
     }
   }
 
-  Future<void> send(Map<String, dynamic> data, Device device) async {
+  /// 把 [data] 发给 [device]，发出去了返回 true
+  Future<bool> send(Map<String, dynamic> data, Device device) async {
     try {
       await DioClient.post('${device.url}:${device.messagePort}', data: data);
+      return true;
     } catch (e) {
       Log.e('send mesage to ${device.url} error : $e');
+      return false;
     }
   }
 

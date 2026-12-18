@@ -33,9 +33,10 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   List<Map<String, dynamic>> cache = [];
   Map<String, XFile> webFileSendCache = {};
 
-  // 储存已经发送过的消息
-  // 在第一次连接到设备的时候，会将消息同步过去
-  List<Map<String, dynamic>> messageCache = [];
+  /// 聊天室的消息记录：本机发的消息，加上别的设备发来的文字和文件。
+  /// 设备新加入、重开后再连进来、掉线后又连上时补发给它，见 [RoomLog]
+  final List<Map<String, dynamic>> messageCache = [];
+  late final RoomLog roomLog = RoomLog(messageCache);
   // 给网页端用的，浏览器轮询 /message 从这里取
   final WebMessageHub webHub = WebMessageHub();
   // 输入框用到的焦点
@@ -48,16 +49,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
 
   Future<void> init() async {
     WidgetsBinding.instance.addObserver(this);
-    ChatService.messageHandler = (data) {
-      Log.i('handleMessage :$data');
-      MessageBaseInfo info = MessageBaseInfo.resolveMessage(data);
-      // 浏览器发来的消息也记进网页端的消息里，刷新网页、换个浏览器都还能看到。
-      // 存原始数据，网页端用里面的 msgId 去重
-      if (info.deviceType == DeviceType.browser && info is! JoinMessage) {
-        webHub.add(data);
-      }
-      handleMessage(info, messageItems);
-    };
+    ChatService.messageHandler = receiveMessage;
     if (GetPlatform.isWeb) {
       // Broswer do not have message server, so we need to simulate the message server by polling
       String urlPrefix = url;
@@ -125,12 +117,45 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     }
   }
 
+  /// 收到别的设备或浏览器发来的消息
+  void receiveMessage(Map<String, dynamic> data) {
+    Log.i('handleMessage :$data');
+    MessageBaseInfo info = MessageBaseInfo.resolveMessage(data);
+    final ReceivedMessage received = roomLog.receive(data, deviceController.uniqueKey);
+    if (received == ReceivedMessage.duplicate) {
+      return;
+    }
+    if (received == ReceivedMessage.mine) {
+      _showRestoredMessage(info, data);
+      return;
+    }
+    // 浏览器发来的消息也记进网页端的消息里，刷新网页、换个浏览器都还能看到。
+    // 存原始数据，网页端用里面的 msgId 去重
+    if (info.deviceType == DeviceType.browser && info is! JoinMessage) {
+      webHub.add(data);
+    }
+    // 补发的历史消息一来就是一串，不振动
+    handleMessage(info, messageItems, quiet: data['history'] == true);
+  }
+
+  /// 本机重开前自己发的消息，别的设备补发回来了，照自己发的样子显示
+  void _showRestoredMessage(MessageBaseInfo info, Map<String, dynamic> data) {
+    final Widget? item = MessageItemFactory.getMessageItem(info, true);
+    if (item == null) {
+      return;
+    }
+    webHub.add(data);
+    messageItems.add(item);
+    scrollController.scrollToEnd();
+    update();
+  }
+
   void sendMessage(MessageBaseInfo info) {
     info.deviceType = deviceController.deviceType;
     info.deviceId = deviceController.uniqueKey;
-    messageCache.add(info.toJson());
-    webHub.add(info.toJson());
-    deviceController.sendToAll(info.toJson());
+    final Map<String, dynamic> message = roomLog.send(info.toJson());
+    webHub.add(message);
+    deviceController.sendToAll(message);
   }
 
   // 发送文本消息
@@ -259,15 +284,26 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     }
   }
 
-  /// 把 [messages]（不传就是本机发过的全部消息）按顺序补发给 [device]
+  /// 把 [messages]（不传就是全部记录）按顺序补发给 [device]。补发的消息带上 history 标记，
+  /// 对方收到不振动
   Future<void> sendHistoryMessages(Device device, [List<Map<String, dynamic>>? messages]) async {
     // 一条发完再发下一条，对方按原来的顺序显示
     for (Map<String, dynamic> data in messages ?? List.of(messageCache)) {
-      await deviceController.send(data, device);
+      // 对方连不上就停下，免得每条都白等一遍超时
+      if (!await deviceController.send({...data, 'history': true}, device)) {
+        break;
+      }
     }
   }
 
-  Future<void> handleMessage(MessageBaseInfo info, List<Widget?> children) async {
+  /// 把聊天室的记录补发给 [device]。新版本的设备（连接消息带 sessionId）能按 msgId 去重，补发全部记录；
+  /// 旧版本只补发本机自己发的。要补发的消息在调用时就取好，之后新发的消息走 sendToAll
+  Future<void> replayHistory(Device device) {
+    return sendHistoryMessages(device, roomLog.replay(full: device.sessionId != null, myId: deviceController.uniqueKey));
+  }
+
+  /// 处理收到的消息。[quiet] 为 true 时不振动，补发的历史消息用
+  Future<void> handleMessage(MessageBaseInfo info, List<Widget?> children, {bool quiet = false}) async {
     if (info.deviceId == deviceController.uniqueKey) {
       return;
     }
@@ -299,9 +335,14 @@ class ChatController extends GetxController with WidgetsBindingObserver {
           return;
         }
         final JoinRegistration registration = deviceController.registerJoin(joinMessage, urlPrefix);
+        // 新加入、重开过的设备补发记录；新版本的设备掉线后又连进来（没重开）也补发，
+        // 掉线期间的消息它没收到，重复的它会按 msgId 去掉。
         // 要补发的消息和登记同时取好，中间不能 await：登记之后新发的消息会经 sendToAll 直接发给它，
         // 晚一步取的话，这些消息又会被补发一遍，对方收到两条
-        final List<Map<String, dynamic>>? history = registration.needsHistory ? List.of(messageCache) : null;
+        final bool full = joinMessage.sessionId != null;
+        final List<Map<String, dynamic>>? history = registration.needsHistory || (full && registration.wasOffline)
+            ? roomLog.replay(full: full, myId: deviceController.uniqueKey)
+            : null;
         // 对方发来的不是回复（它刚启动、刚发现本机，或者手动连过来），都要回一条，它才会把本机加进设备列表。
         // 以前只在本机觉得还没回过时才回：对方重启得快，或者重启前的端口还被占着，本机察觉不到，
         // 就再也不回了，对方一直连不上
@@ -377,7 +418,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       children.add(item);
       // 自动滑动，振动，更新UI
       scrollController.scrollToEnd();
-      vibrate();
+      if (!quiet) {
+        vibrate();
+      }
       update();
     }
   }

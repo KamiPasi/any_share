@@ -101,8 +101,11 @@ void main() {
 
     test('掉线的记录收到连接消息后恢复在线', () {
       final device = _device('a', session: 's1')..isAlive = false;
-      registerJoinedDevice([device], id: 'a', url: _phoneUrl, messagePort: 12000, sessionId: 's1');
+      final r = registerJoinedDevice([device], id: 'a', url: _phoneUrl, messagePort: 12000, sessionId: 's1');
       expect(device.isAlive, isTrue);
+      // 同一次启动，不算重启，但掉线期间的消息它没收到
+      expect(r.restarted, isFalse);
+      expect(r.wasOffline, isTrue);
     });
 
     test('卸载重装后 id 变了：同一地址和端口上的旧记录删掉', () {
@@ -288,6 +291,83 @@ void main() {
       await Future.delayed(const Duration(milliseconds: 300));
       expect(contents().where((content) => content == '同时发的新消息'), hasLength(1));
       expect(contents().where((content) => content == '之前的消息'), hasLength(1));
+    });
+
+    /// 别的设备 [from] 发来的一条文字消息，带 msgId
+    Map<String, dynamic> theirs(String content, {String from = 'tablet'}) {
+      return {
+        'msgType': 'text',
+        'deviceName': from,
+        'deviceId': from,
+        'deviceType': 'android',
+        'content': content,
+        'msgId': RoomLog.newId(),
+      };
+    }
+
+    test('新加入的设备收到聊天室的全部记录，包括它重开前发的；旧版本只收到本机发的', () async {
+      chat.roomLog.send(text('电脑发的'));
+      chat.roomLog.receive(theirs('平板发的'), devices.uniqueKey);
+      chat.roomLog.receive(theirs('手机重开前发的', from: 'phone'), devices.uniqueKey);
+      chat.roomLog.send(TextMessage(content: '复制的内容', deviceName: 'windows').toJson()..['msgType'] = 'clip');
+
+      await chat.handleMessage(join(session: 's1'), []);
+      expect(phone.types, ['join', 'text', 'text', 'text']);
+      expect([for (final m in phone.received.skip(1)) m['content']], ['电脑发的', '平板发的', '手机重开前发的']);
+      expect(phone.received.skip(1).every((m) => m['history'] == true && m['msgId'] is String), isTrue);
+
+      // 2.3.2 不认 msgId，去不了重：只补发本机自己发的，和以前一样
+      final _Peer old = _Peer();
+      await old.start();
+      addTearDown(old.close);
+      await chat.handleMessage(join(id: 'old', session: null, port: old.port), []);
+      expect(old.types, ['join', 'text']);
+      expect(old.received.last['content'], '电脑发的');
+    });
+
+    test('新版本的设备掉线后又连上（没重开）：把记录补发给它，旧版本不补发', () async {
+      chat.roomLog.send(text('掉线期间发的'));
+      // 定时检测发现它又在线了
+      final Device back = _device('phone', url: 'http://127.0.0.1', port: phone.port, session: 's1')..isAlive = false;
+      await devices.checkAlive(back);
+      expect(back.isAlive, isTrue);
+      await _eventually(() => phone.types.contains('text'));
+      expect(phone.received.single['content'], '掉线期间发的');
+
+      // 它又发来连接消息（同一次启动），之前记录是离线的，也补发
+      await chat.handleMessage(join(session: 's2'), []);
+      phone.received.clear();
+      devices.connectDevice.single.isAlive = false;
+      await chat.handleMessage(join(session: 's2'), []);
+      expect(phone.types, ['join', 'text']);
+
+      // 旧版本不补发
+      final _Peer old = _Peer();
+      await old.start();
+      addTearDown(old.close);
+      final Device oldBack = _device('old', url: 'http://127.0.0.1', port: old.port)..isAlive = false;
+      await devices.checkAlive(oldBack);
+      expect(oldBack.isAlive, isTrue);
+      await Future.delayed(const Duration(milliseconds: 300));
+      expect(old.received, isEmpty);
+    });
+
+    test('补发回来的消息只显示一次，本机重开前发的按自己发的显示', () async {
+      final int before = chat.messageItems.length;
+      final Map<String, dynamic> fromTablet = theirs('平板发的')..['history'] = true;
+      chat.receiveMessage(fromTablet);
+      expect(chat.messageItems.length, before + 1);
+      expect(chat.messageCache, contains(fromTablet));
+      // 另一台设备也补发了这一条
+      chat.receiveMessage(Map.of(fromTablet));
+      expect(chat.messageItems.length, before + 1);
+
+      final Map<String, dynamic> mine = theirs('本机重开前发的', from: devices.uniqueKey)..['history'] = true;
+      chat.receiveMessage(mine);
+      expect(chat.messageItems.length, before + 2);
+      expect(chat.messageCache, contains(mine));
+      chat.receiveMessage(Map.of(mine));
+      expect(chat.messageItems.length, before + 2);
     });
 
     test('对方换了端口重新连进来，之后的消息发到新端口', () async {
