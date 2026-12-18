@@ -49,9 +49,11 @@ class ShareIntentService {
     required this.sendFile,
     required this.sendText,
     required this.onlineDevices,
+    required this.knownDevices,
     required this.waitForDevice,
     required this.notify,
     this.graceUntil,
+    this.reconnectWait = defaultReconnectWait,
     this.channel = const MethodChannel(channelName),
   });
 
@@ -63,6 +65,7 @@ class ShareIntentService {
       sendFile: chat.sendFileMessageByPath,
       sendText: chat.sendTextMessage,
       onlineDevices: devices.availableDevice,
+      knownDevices: () => devices.connectDevice.length,
       waitForDevice: (timeout) => waitForOnlineDevice(devices, timeout),
       notify: (message) {
         showToast(message, duration: const Duration(seconds: 3));
@@ -77,6 +80,10 @@ class ShareIntentService {
 
   /// 刚启动时设备之间要过几秒才连上，这段时间里没有设备在线先不提示，见 [graceUntil]
   static const Duration startupGrace = Duration(seconds: 10);
+
+  /// 有设备但都显示离线时，发之前最多等它们恢复在线这么久，原因见 [handle]。
+  /// 检测每 2 秒一轮，速享回到前台时还没结束的那一轮，最多再过几秒才有结果
+  static const Duration defaultReconnectWait = Duration(seconds: 5);
 
   /// 分享的内容进了聊天室的记录，速享开着时，之后新加入、重开速享后再连进来、掉线后又连上的设备
   /// 都会收到补发（见 RoomLog）。只有 2.3.2 及以前的设备掉线后靠定时检测恢复在线时收不到
@@ -97,6 +104,9 @@ class ShareIntentService {
   /// 在线的设备数
   final int Function() onlineDevices;
 
+  /// 设备列表里的设备数，在线的和显示离线的都算
+  final int Function() knownDevices;
+
   /// 等到有设备在线返回 true，最多等 timeout
   final Future<bool> Function(Duration timeout) waitForDevice;
 
@@ -107,6 +117,12 @@ class ShareIntentService {
   /// 分享的内容这时已经进了聊天记录，刚启动时连上来的设备都是第一次连上，会随聊天记录收到
   final DateTime? graceUntil;
 
+  /// 有设备但都显示离线时，发之前最多等它们恢复在线这么久，见 [handle]
+  final Duration reconnectWait;
+
+  /// 前面的分享都处理完的时候。分享按交过来的顺序一次一次地发，前一次还在等设备时，后一次排在后面
+  Future<void> _previous = Future<void>.value();
+
   /// 开始接收分享，先取走 MainActivity 冷启动时攒下的。
   /// 返回时攒下的内容都已经发出（没有设备在线时进了聊天记录），没有设备在线的提示可能还在等
   Future<void> start() async {
@@ -115,7 +131,8 @@ class ShareIntentService {
       final List<Object?> pending = await channel.invokeListMethod<Object?>('take_shares') ?? const [];
       for (final Object? share in pending) {
         if (share is Map) {
-          final _Outcome outcome = await _send(SharedContent.fromMap(share));
+          // 刚启动时设备都还没连上来，不用等，连上来的都是第一次连上，会随聊天记录收到
+          final _Outcome outcome = await _inTurn(() => _send(SharedContent.fromMap(share)));
           unawaited(_report(outcome));
         }
       }
@@ -124,9 +141,32 @@ class ShareIntentService {
     }
   }
 
-  /// 发出一次分享的内容，出了问题或者没有设备在线时提示
+  /// 发出速享开着时交过来的一次分享，出了问题或者没有设备在线时提示。
+  ///
+  /// 从别的应用分享过来时，速享往往在后台待了一会儿。新版本的安卓，应用退到后台几秒后系统就不让它联网
+  /// （Android 16 模拟器上实测），定时检测连不上设备，把它们都标成了离线；
+  /// 速享回到前台后，要等下一轮检测才知道设备其实在线。
+  /// 这时直接发，内容只进聊天记录，等设备恢复在线才作为补发收到，2.3.2 及以前的设备还收不到补发。
+  /// 所以有设备但都显示离线时，先等它们恢复在线（最多 [reconnectWait]）再发
   Future<void> handle(SharedContent share) async {
-    await _report(await _send(share));
+    await _report(await _sendLive(share));
+  }
+
+  Future<_Outcome> _sendLive(SharedContent share) {
+    return _inTurn(() async {
+      if (onlineDevices() == 0 && knownDevices() > 0) {
+        await waitForDevice(reconnectWait);
+      }
+      return _send(share);
+    });
+  }
+
+  /// 等前面的分享处理完再做 [task]
+  Future<T> _inTurn<T>(Future<T> Function() task) {
+    final Future<T> result = _previous.then((_) => task());
+    // 前一次出错不影响后面的，错误由等着 result 的地方处理
+    _previous = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
   }
 
   Future<Object?> _onMethodCall(MethodCall call) async {
@@ -134,7 +174,7 @@ class ShareIntentService {
       case 'shared':
         final Object? arguments = call.arguments;
         if (arguments is Map) {
-          final _Outcome outcome = await _send(SharedContent.fromMap(arguments));
+          final _Outcome outcome = await _sendLive(SharedContent.fromMap(arguments));
           unawaited(_report(outcome));
         }
         return null;

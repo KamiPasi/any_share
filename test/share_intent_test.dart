@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -61,14 +62,23 @@ class _FakeActivity implements BinaryMessenger {
 class _Harness {
   _Harness({
     this.online = 0,
+    this.known = 0,
     this.deviceComesOnline = false,
     this.graceUntil,
     this.unreadable = const {},
   });
 
   int online;
+
+  /// 设备列表里的设备数，在线的和显示离线的都算
+  final int known;
+
+  /// 等设备时有没有设备恢复在线，恢复了在线设备数变成 1
   final bool deviceComesOnline;
   final DateTime? graceUntil;
+
+  /// 设了的话，等设备时一直等到它完成，完成的值是有没有设备恢复在线
+  Completer<bool>? gate;
 
   /// 发送时读不出来的文件
   final Set<String> unreadable;
@@ -79,18 +89,31 @@ class _Harness {
   final List<String> tips = [];
   final List<Duration> waits = [];
 
+  /// 等设备和发送的先后
+  final List<String> events = [];
+
   late final ShareIntentService service = ShareIntentService(
     sendFile: (path) async {
       if (unreadable.contains(path)) {
         throw FileSystemException('Cannot open file', path);
       }
       files.add(path);
+      events.add('send $path');
     },
-    sendText: texts.add,
+    sendText: (text) {
+      texts.add(text);
+      events.add('text $text');
+    },
     onlineDevices: () => online,
+    knownDevices: () => known,
     waitForDevice: (timeout) async {
       waits.add(timeout);
-      return deviceComesOnline;
+      events.add('wait');
+      final bool comesOnline = await (gate?.future ?? Future.value(deviceComesOnline));
+      if (comesOnline) {
+        online = 1;
+      }
+      return comesOnline;
     },
     notify: tips.add,
     graceUntil: graceUntil,
@@ -173,7 +196,7 @@ void main() {
 
   group('发出分享的内容', () {
     test('有设备在线：按顺序发出文件，不提示', () async {
-      final _Harness h = _Harness(online: 1);
+      final _Harness h = _Harness(online: 1, known: 1);
       await h.service.handle(const SharedContent(files: ['/a.jpg', '/b.jpg']));
       expect(h.files, ['/a.jpg', '/b.jpg']);
       expect(h.tips, isEmpty);
@@ -188,10 +211,27 @@ void main() {
       expect(h.tips, isEmpty);
     });
 
-    test('没有设备在线：照样交给聊天（进聊天记录），提示设备连上后会自动发过去', () async {
+    test('没有设备在线、列表里也没有设备：不等，照样交给聊天（进聊天记录），提示设备连上后会自动发过去', () async {
       final _Harness h = _Harness();
       await h.service.handle(const SharedContent(files: ['/a.jpg']));
       expect(h.files, ['/a.jpg']);
+      expect(h.waits, isEmpty);
+      expect(h.tips, [ShareIntentService.noDeviceTip]);
+    });
+
+    test('有设备但都显示离线（速享刚回到前台，还没检测到）：先等它们恢复在线再发，恢复了就不提示', () async {
+      final _Harness h = _Harness(known: 1, deviceComesOnline: true);
+      await h.service.handle(const SharedContent(files: ['/a.jpg']));
+      expect(h.events, ['wait', 'send /a.jpg']);
+      expect(h.waits, [ShareIntentService.defaultReconnectWait]);
+      expect(h.tips, isEmpty);
+    });
+
+    test('有设备但都显示离线、等到时间也没恢复：照样发（进聊天记录），提示，不再多等', () async {
+      final _Harness h = _Harness(known: 1);
+      await h.service.handle(const SharedContent(files: ['/a.jpg']));
+      expect(h.events, ['wait', 'send /a.jpg']);
+      expect(h.waits, [ShareIntentService.defaultReconnectWait]);
       expect(h.tips, [ShareIntentService.noDeviceTip]);
     });
 
@@ -275,6 +315,36 @@ void main() {
       expect(h.tips, isEmpty);
     });
 
+    test('冷启动攒下的分享直接发，不先等设备', () async {
+      final _Harness h = _Harness(known: 1, deviceComesOnline: true);
+      h.activity.pending = [
+        {'files': ['/cache/shared/1/a.jpg'], 'failed': 0},
+      ];
+      await h.service.start();
+      expect(h.events, ['send /cache/shared/1/a.jpg']);
+      expect(h.waits, isEmpty);
+    });
+
+    test('交过来的分享按顺序发：前一次还在等设备时，后一次排在后面；设备恢复在线后不再等', () async {
+      final _Harness h = _Harness(known: 1)..gate = Completer<bool>();
+      await h.service.start();
+      final Future<ByteData?> first = h.activity.invoke('shared', {
+        'files': ['/a.jpg'],
+        'failed': 0,
+      });
+      final Future<ByteData?> second = h.activity.invoke('shared', {
+        'files': [],
+        'failed': 0,
+        'text': 'hello',
+      });
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(h.events, ['wait']);
+      h.gate!.complete(true);
+      await Future.wait([first, second]);
+      expect(h.events, ['wait', 'send /a.jpg', 'text hello']);
+      expect(h.tips, isEmpty);
+    });
+
     test('clip_changed 不处理：不发消息也不提示，别的方法回「没有实现」', () async {
       final _Harness h = _Harness(online: 1);
       await h.service.start();
@@ -331,7 +401,8 @@ void main() {
     late File photo;
     late List<String> tips;
 
-    JoinMessage join({String session = 's1'}) {
+    /// 电脑发来的连接消息。[session] 为 null 时是 2.3.2 及以前的版本，它们不带 sessionId
+    JoinMessage join({String? session = 's1'}) {
       return JoinMessage()
         ..deviceId = 'pc'
         ..deviceName = 'PC'
@@ -342,14 +413,24 @@ void main() {
         ..sessionId = session;
     }
 
-    ShareIntentService service({DateTime? graceUntil}) {
+    /// 设备真的连不上时，[reconnectWait] 默认只等一小会儿，免得每个测试都等满 5 秒。[waits] 记下每次等了多久
+    ShareIntentService service({
+      DateTime? graceUntil,
+      Duration reconnectWait = const Duration(milliseconds: 300),
+      List<Duration>? waits,
+    }) {
       return ShareIntentService(
         sendFile: chat.sendFileMessageByPath,
         sendText: chat.sendTextMessage,
         onlineDevices: devices.availableDevice,
-        waitForDevice: (timeout) => waitForOnlineDevice(devices, timeout),
+        knownDevices: () => devices.connectDevice.length,
+        waitForDevice: (timeout) {
+          waits?.add(timeout);
+          return waitForOnlineDevice(devices, timeout);
+        },
         notify: tips.add,
         graceUntil: graceUntil,
+        reconnectWait: reconnectWait,
       );
     }
 
@@ -435,6 +516,49 @@ void main() {
       await _eventually(() => sharedFileIds().isNotEmpty);
       await Future.delayed(const Duration(milliseconds: 300));
       expect(sharedFileIds(), hasLength(1));
+    });
+
+    /// 电脑其实连得上，速享这边却当它离线（速享在后台时系统不让它联网，定时检测连不上电脑），
+    /// 这时从别的应用分享，速享回到前台。返回电脑收到的分享文件消息
+    Future<List<Map<String, dynamic>>> shareWhilePcLooksOffline(JoinMessage pcJoin) async {
+      await chat.handleMessage(pcJoin, []);
+      // 聊天室里先有一条记录：新版本的电脑恢复在线时会补发它，分享的消息正好赶上补发
+      chat.sendTextMessage('earlier');
+      await _eventually(() => pc.types.contains('text'));
+      devices.connectDevice.single.isAlive = false;
+      devices.update();
+      pc.received.clear();
+
+      final List<Duration> waits = [];
+      final Future<void> handling = service(
+        reconnectWait: const Duration(seconds: 5),
+        waits: waits,
+      ).handle(SharedContent(files: [photo.path]));
+      await _eventually(() => waits.isNotEmpty);
+      await devices.checkAlive(devices.connectDevice.single);
+      // 电脑一恢复在线就发，不用等满 5 秒
+      await handling.timeout(const Duration(seconds: 3));
+      await _eventually(() => sharedFileIds().isNotEmpty);
+      await Future.delayed(const Duration(milliseconds: 300));
+      expect(tips, isEmpty);
+      return [
+        for (final Map<String, dynamic> message in pc.received)
+          if (message['msgType'] == 'file' && message['fileName'] == 'IMG_0001.jpg') message,
+      ];
+    }
+
+    test('电脑其实在线、速享这边显示离线时分享：等检测到它在线再当场发，只收到一次，不提示', () async {
+      final List<Map<String, dynamic>> shared = await shareWhilePcLooksOffline(join());
+      expect(shared, hasLength(1));
+      expect(shared.single['history'], isNull);
+      // 之前那条作为补发又收到一次，电脑按 msgId 去重
+      expect(pc.received.where((m) => m['msgType'] == 'text').single['history'], isTrue);
+    });
+
+    test('2.3.2 的电脑（不带 sessionId）其实在线、速享这边显示离线时分享：等它在线后当场发，它也收到', () async {
+      final List<Map<String, dynamic>> shared = await shareWhilePcLooksOffline(join(session: null));
+      expect(shared, hasLength(1));
+      expect(shared.single['history'], isNull);
     });
 
     test('刚启动时分享、等待期间设备连上了：不提示，设备只收到一次', () async {
