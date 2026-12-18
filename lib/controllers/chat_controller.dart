@@ -294,7 +294,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   Future<void> sendHistoryMessages(Device device, [List<Map<String, dynamic>>? messages]) async {
     // 一条发完再发下一条，对方按原来的顺序显示
     for (Map<String, dynamic> data in messages ?? List.of(messageCache)) {
-      // 对方连不上就停下，免得每条都白等一遍超时
+      // 对方连不上就停下，免得每条都白等一遍超时。没发完的，下次检测到它在线时重新补发
       if (!await deviceController.send({...data, 'history': true}, device)) {
         break;
       }

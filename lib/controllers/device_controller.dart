@@ -127,6 +127,12 @@ class DeviceController extends GetxController {
   /// 正在 ping 的设备。上一次还没结果就不再发，免得每 2 秒堆一个请求
   final Set<Device> _pinging = {};
 
+  /// 有消息没送到的设备，下次检测到它在线时补发记录，见 [send]
+  final Set<Device> _missed = {};
+
+  /// 正在补发记录的设备，同一台设备同时只补发一份
+  final Set<Device> _replaying = {};
+
   void checkConnectStat() {
     Timer.periodic(const Duration(seconds: 2), (timer) {
       // 期间可能有设备加进来或者被删掉，所以遍历一份拷贝
@@ -166,18 +172,29 @@ class DeviceController extends GetxController {
       if (device.endpoint != endpoint) {
         return;
       }
+      final bool cameBack = alive && !device.isAlive;
       if (device.isAlive != alive) {
         device.isAlive = alive;
         update();
-        // 掉线后又连上了：它没重开，不会再发连接消息过来，掉线期间的消息要补给它。
-        // 新版本的设备能按 msgId 去重，补发全部记录；旧版本不能去重，不补发
-        if (alive && device.sessionId != null) {
-          chatController.replayHistory(device);
-        }
+      }
+      // 掉线后又连上了（它没重开，不会再发连接消息过来），或者之前有消息没送到：把记录补发给它。
+      // 新版本的设备能按 msgId 去重，补发全部记录；旧版本不能去重，不补发
+      if (alive && device.sessionId != null && (cameBack || _missed.contains(device))) {
+        _replay(device);
       }
     } finally {
       _pinging.remove(device);
     }
+  }
+
+  /// 把聊天室的记录补发给 [device]，同一台设备同时只补发一份。
+  /// 补发途中发送失败的话，[send] 会再记下来，下次检测到它在线时重新补发
+  void _replay(Device device) {
+    if (!_replaying.add(device)) {
+      return;
+    }
+    _missed.remove(device);
+    chatController.replayHistory(device).whenComplete(() => _replaying.remove(device));
   }
 
   String historyPath = GetPlatform.isWeb ? '' : '${RuntimeEnvir.filesPath}/history';
@@ -313,13 +330,23 @@ class DeviceController extends GetxController {
     }
   }
 
-  /// 把 [data] 发给 [device]，发出去了返回 true
+  /// 把 [data] 发给 [device]，发出去了返回 true。
+  ///
+  /// 发不出去时，新版本的设备记下「有消息没送到」，下次检测到它在线时把记录补发给它（见 [_checkAlive]）。
+  /// 对方在后台被系统冻结时就会这样：连接能建立，消息却等不到回应，超时以后就丢了；
+  /// 而检测只看到「连上了没回应」，一直当它在线，不会因为它恢复了就补发。
+  /// 旧版本不能去重，不补发
   Future<bool> send(Map<String, dynamic> data, Device device) async {
+    final String endpoint = device.endpoint;
     try {
-      await DioClient.post('${device.url}:${device.messagePort}', data: data);
+      await DioClient.post(endpoint, data: data);
       return true;
     } catch (e) {
       Log.e('send mesage to ${device.url} error : $e');
+      // 发送期间对方重新连进来、换了地址或端口的，连接消息那边会补发
+      if (device.sessionId != null && device.endpoint == endpoint) {
+        _missed.add(device);
+      }
       return false;
     }
   }
@@ -349,8 +376,9 @@ class DeviceController extends GetxController {
 /// - 回了 /ping：在线，返回 true
 /// - [connectTimeout] 内连不上（端口没开、地址不通）或者回了错误：离线，返回 false
 /// - 连上了但 [responseTimeout] 内没回应：说不准，返回 null。手机上的速享退到后台一分钟左右
-///   会被系统冻结，这时系统照样接受连接，发过去的消息等速享回到前台再处理，
-///   不能因此就当它离线、不再给它发消息
+///   会被系统冻结，这时系统照样接受连接，但不处理请求。不能因此就当它离线：
+///   它回到前台后还会一直在线，不会再发连接消息。冻结期间发不出去的消息，
+///   由 [DeviceController.send] 记下，等它恢复后补发记录
 Future<bool?> probeChatServer(
   String endpoint, {
   Duration connectTimeout = const Duration(seconds: 5),

@@ -8,6 +8,7 @@ import 'package:settings/settings.dart' as settings;
 import 'package:speed_share/common/common.dart';
 import 'package:speed_share/controllers/controllers.dart';
 import 'package:speed_share/models/models.dart';
+import 'package:speed_share/services/dio_service.dart';
 
 const _phoneUrl = 'http://192.168.1.5';
 
@@ -23,11 +24,31 @@ class _Peer {
   /// 收到 POST、回应之前调用
   void Function(Map<String, dynamic> message)? onPost;
 
+  /// 为 true 时假装在后台被冻结：照样接受连接，但不回应 /ping 和消息，收到的消息也不记
+  bool hold = false;
+  final List<HttpRequest> _held = [];
+
   int get port => _server.port;
+
+  /// 从冻结中恢复：还在等的 /ping 照常回 pong，冻结期间的消息丢掉
+  void release() {
+    hold = false;
+    for (final HttpRequest request in _held) {
+      if (request.uri.path == '/ping') {
+        request.response.write('pong');
+        request.response.close().catchError((_) {});
+      }
+    }
+    _held.clear();
+  }
 
   Future<void> start() async {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server.listen((request) async {
+      if (hold) {
+        _held.add(request);
+        return;
+      }
       if (request.method == 'POST') {
         final Map<String, dynamic> message = jsonDecode(await utf8.decoder.bind(request).join());
         received.add(message);
@@ -398,6 +419,63 @@ void main() {
       await chat.receiveMessage({...file, 'port': phone.port});
       expect(chat.messageItems.length, before + 1);
       expect(logged(), isTrue);
+    });
+
+    /// 发消息、检测都等 300 毫秒就算超时
+    void shortTimeouts() {
+      final Duration? receiveTimeout = DioClient.options.receiveTimeout;
+      DioClient.options.receiveTimeout = const Duration(milliseconds: 300);
+      devices.responseTimeout = const Duration(milliseconds: 300);
+      addTearDown(() {
+        DioClient.options.receiveTimeout = receiveTimeout;
+        devices.responseTimeout = const Duration(seconds: 30);
+      });
+    }
+
+    test('对方在后台被冻结时发的消息没送到：它恢复后检测到在线就补发记录，旧版本不补发', () async {
+      shortTimeouts();
+      final _Peer old = _Peer();
+      await old.start();
+      addTearDown(old.close);
+      final Device frozen = _device('phone', url: 'http://127.0.0.1', port: phone.port, session: 's1');
+      final Device oldFrozen = _device('old', url: 'http://127.0.0.1', port: old.port);
+      devices.connectDevice.addAll([frozen, oldFrozen]);
+      phone.hold = true;
+      old.hold = true;
+
+      chat.sendMessage(TextMessage(content: '冻结时发的', deviceName: 'windows'));
+      // 等发送超时
+      await Future.delayed(const Duration(milliseconds: 1500));
+      // 检测只看到连上了没回应，照样当它在线
+      expect(frozen.isAlive, isTrue);
+      expect(oldFrozen.isAlive, isTrue);
+
+      phone.release();
+      old.release();
+      await devices.checkAlive(frozen);
+      await devices.checkAlive(oldFrozen);
+      await _eventually(() => phone.types.contains('text'));
+      expect(phone.received.single['content'], '冻结时发的');
+      expect(phone.received.single['history'], isTrue);
+      // 旧版本不能去重，不补发
+      await Future.delayed(const Duration(milliseconds: 500));
+      expect(old.received, isEmpty);
+    });
+
+    test('补发记录时对方没回应：停下，它恢复后重新补发', () async {
+      shortTimeouts();
+      chat.roomLog.send(text('第一条'));
+      chat.roomLog.send(text('第二条'));
+      final Device frozen = _device('phone', url: 'http://127.0.0.1', port: phone.port, session: 's1');
+      devices.connectDevice.add(frozen);
+      phone.hold = true;
+      await chat.replayHistory(frozen);
+      expect(phone.received, isEmpty);
+
+      phone.release();
+      await devices.checkAlive(frozen);
+      await _eventually(() => phone.received.length >= 2);
+      expect([for (final m in phone.received) m['content']], ['第一条', '第二条']);
     });
 
     test('对方换了端口重新连进来，之后的消息发到新端口', () async {
