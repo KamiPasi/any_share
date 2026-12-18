@@ -10,7 +10,6 @@ import 'package:speed_share/generated/l10n.dart';
 import 'package:speed_share/modules/widget/header.dart';
 import 'package:speed_share/modules/share_chat_window.dart';
 import 'package:speed_share/themes/theme.dart';
-import 'package:speed_share/services/services.dart';
 import 'recent_connect_container.dart';
 
 @Deprecated('DesktopHome is deprecated')
@@ -37,7 +36,6 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    handleSendFile();
     Future.delayed(Duration.zero, () async {
       if (privacySetting.get() == null) {
         await Get.to(
@@ -70,46 +68,7 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  // 处理其他软件过来的分享
-  Future<void> handleSendFile() async {
-    if (GetPlatform.isAndroid) {
-      MethodChannel channel = const MethodChannel('send_channel');
-      channel.setMethodCallHandler((call) async {
-        if (call.method == 'clip_changed') {
-          if (call.arguments != null) {
-            ClipboardService.instance.setClipboard(call.arguments);
-          } else {
-            ClipboardService.instance.onClipboardChanged();
-          }
-        }
-        if (call.method == 'send_file') {
-          if (call.arguments == null) {
-            showToast(l10n.shareFileFailed);
-            return;
-          }
-          // File file = File.fromUri(Uri.parse(call.arguments));
-          // print(file.path);
-          Log.d('call -> ${call.arguments}');
-          String realPath = call.arguments;
-          // realPath = realPath.replaceAll(
-          //   RegExp('^/data_app'),
-          //   '/data/app',
-          // );
-          // realPath = realPath.replaceAll(
-          //   RegExp('^/525!'),
-          //   '/sdcard',
-          // );
-          // realPath = realPath.replaceAll(
-          //   'content://com.nightmare.appmanager.fileprovider/root',
-          //   '',
-          // );
-          Log.d('send_file response realPath => $realPath');
-          ChatController controller = Get.find();
-          controller.sendFileMessageByPath(realPath);
-        }
-      });
-    }
-  }
+  // 其他应用分享进来的文件和文字改在 ShareIntentService 里处理，见 lib/services/share_intent_service.dart
 
   double size = 100;
 

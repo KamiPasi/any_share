@@ -5,30 +5,36 @@ import android.content.ClipboardManager;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.ParcelFileDescriptor;
+import android.os.Parcelable;
 import android.os.PowerManager;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.DragEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.MimeTypeMap;
 import androidx.annotation.NonNull;
 import androidx.core.view.WindowCompat;
 import java.io.File;
-import java.io.FileDescriptor;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.channels.FileChannel;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.android.FlutterSurfaceView;
 import io.flutter.embedding.engine.FlutterEngine;
@@ -40,6 +46,13 @@ public class MainActivity extends FlutterActivity {
     MethodChannel channel;
     PowerManager.WakeLock wakeLock = null;
     static String TAG = "Nightmare";
+
+    /** 分享进来、还没交给 Dart 的内容，见 deliverShare。只在主线程读写 */
+    private final List<Map<String, Object>> pendingShares = new ArrayList<>();
+    /** Dart 已经来取过分享（见 configureFlutterEngine），之后的分享直接交过去 */
+    private boolean dartReady = false;
+    /** 复制分享进来的文件。视频之类的大文件要复制好一会儿，不能放在主线程；一次处理一个分享，保持先后顺序 */
+    private final ExecutorService shareExecutor = Executors.newSingleThreadExecutor();
 
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -70,20 +83,11 @@ public class MainActivity extends FlutterActivity {
             window.setStatusBarColor(0x00000000);
             window.getDecorView().setSystemUiVisibility(PlatformPlugin.DEFAULT_SYSTEM_UI);
         }
-        Intent intent = getIntent();
-        // 下面代码是处理app冷启动的时候处理文件分享
-        // 延时200ms是为了等Flutter注册好method channel回调
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException e) {
-                    e.printStackTrace();
-                }
-                shareFiles(intent);
-            }
-        }).start();
+        // 应用没在运行时被分享拉起走这里，已经在运行时走 onNewIntent。
+        // 被系统回收后重建时（savedInstanceState 不为空）系统会把当初的分享再给一遍，不能再发一次
+        if (savedInstanceState == null) {
+            handleShareIntent(getIntent());
+        }
         final ClipboardManager manager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
 
         manager.addPrimaryClipChangedListener(new ClipboardManager.OnPrimaryClipChangedListener() {
@@ -167,6 +171,7 @@ public class MainActivity extends FlutterActivity {
     protected void onDestroy() {
         releaseWakeLock();
         Log.d(TAG, "释放wakelock");
+        shareExecutor.shutdown();
         super.onDestroy();
     }
 
@@ -210,135 +215,182 @@ public class MainActivity extends FlutterActivity {
     protected void onNewIntent(@NonNull Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        shareFiles(intent);
+        handleShareIntent(intent);
     }
 
+    /**
+     * 别的应用「分享到速享」的文件和文字（AndroidManifest 里注册的 SEND、SEND_MULTIPLE），交给 Dart 发给已连接的设备。
+     * 文件多是 content:// 地址，Dart 读不了，先在后台线程复制到缓存目录，再把路径交过去。
+     */
+    private void handleShareIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String action = intent.getAction();
+        if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            return;
+        }
+        // 从最近任务里重新打开时，系统会把当初拉起速享的分享再给一遍
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return;
+        }
+        final List<Uri> uris = sharedUris(intent);
+        // 只分享了文字（比如在浏览器里分享链接）时当成文字消息发出去。带了文件时，文字多是附带的说明，不单独发
+        CharSequence extraText = uris.isEmpty() ? intent.getCharSequenceExtra(Intent.EXTRA_TEXT) : null;
+        final String text = extraText == null ? null : extraText.toString();
+        Log.d(TAG, "share " + action + ": " + uris.size() + " file(s), text: " + (text != null));
+        shareExecutor.execute(() -> {
+            ArrayList<String> files = new ArrayList<>();
+            int failed = 0;
+            for (Uri uri : uris) {
+                try {
+                    files.add(copyToCache(uri));
+                } catch (Exception e) {
+                    // 没有读取权限（SecurityException）、文件已经不在了，都只算这个文件没发出去，不能让应用崩掉
+                    failed++;
+                    Log.e(TAG, "copy shared file failed: " + uri, e);
+                }
+            }
+            Map<String, Object> share = new HashMap<>();
+            share.put("files", files);
+            share.put("failed", failed);
+            if (text != null) {
+                share.put("text", text);
+            }
+            runOnUiThread(() -> deliverShare(share));
+        });
+    }
 
-    /*
-     *
-     * */
-    private static void copyFileUsingFileChannels(FileInputStream fileInputStream, File dest) throws
-            IOException {
-        FileChannel inputChannel = null;
-        FileChannel outputChannel = null;
-        try {
-            inputChannel = fileInputStream.getChannel();
-            outputChannel = new FileOutputStream(dest).getChannel();
-            outputChannel.transferFrom(inputChannel, 0, inputChannel.size());
-        } finally {
-            inputChannel.close();
-            outputChannel.close();
+    /** 交给 Dart。Dart 还没准备好（冷启动时还在初始化）就先存着，等它来取。在主线程调用 */
+    private void deliverShare(Map<String, Object> share) {
+        if (dartReady && channel != null) {
+            channel.invokeMethod("shared", share);
+        } else {
+            pendingShares.add(share);
         }
     }
 
-    private static void copyFileUsingFileStreams(FileInputStream fileInputStream, File dest)
-            throws IOException {
-        InputStream input = null;
-        OutputStream output = null;
+    /** 分享里的文件地址：一个文件在 EXTRA_STREAM 里，多个文件是 EXTRA_STREAM 列表，有的应用只放在 ClipData 里 */
+    @SuppressWarnings("deprecation")
+    private static List<Uri> sharedUris(Intent intent) {
+        List<Uri> uris = new ArrayList<>();
         try {
-            input = fileInputStream;
-            output = new FileOutputStream(dest);
-            byte[] buf = new byte[1024];
-            int bytesRead;
-            while ((bytesRead = input.read(buf)) > 0) {
-                output.write(buf, 0, bytesRead);
+            if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+                ArrayList<Parcelable> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (streams != null) {
+                    for (Parcelable stream : streams) {
+                        if (stream instanceof Uri) {
+                            uris.add((Uri) stream);
+                        }
+                    }
+                }
+            } else {
+                Parcelable stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (stream instanceof Uri) {
+                    uris.add((Uri) stream);
+                }
             }
-        } finally {
-            input.close();
-            output.close();
+        } catch (RuntimeException e) {
+            // 别的应用在 EXTRA_STREAM 里放了不是地址的东西
+            Log.e(TAG, "read EXTRA_STREAM failed", e);
         }
+        ClipData clip = intent.getClipData();
+        if (uris.isEmpty() && clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) {
+                    uris.add(uri);
+                }
+            }
+        }
+        return uris;
     }
 
-    public void shareFiles(Intent intent) {
-        if (intent.getAction() == Intent.ACTION_SEND) {
-            Uri data_uri;
-            data_uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (data_uri == null) {
-                Log.d(TAG, "sendFile: no data in intent");
-                return;
+    /** 把分享进来的文件复制到缓存目录，返回复制出来的文件路径 */
+    private String copyToCache(Uri uri) throws IOException {
+        String name = sharedFileName(uri);
+        // 每个文件放进单独的目录：同名文件不会互相覆盖，文件名也和原来一样
+        File dir = new File(new File(getCacheDir(), "shared"), UUID.randomUUID().toString());
+        if (!dir.mkdirs()) {
+            throw new IOException("cannot create " + dir);
+        }
+        File target = new File(dir, name);
+        try (InputStream input = getContentResolver().openInputStream(uri);
+             OutputStream output = new FileOutputStream(target)) {
+            if (input == null) {
+                throw new FileNotFoundException("cannot open " + uri);
             }
-            Log.d(TAG, data_uri.toString());
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                output.write(buffer, 0, read);
+            }
+        } catch (IOException | RuntimeException e) {
+            target.delete();
+            dir.delete();
+            throw e;
+        }
+        return target.getAbsolutePath();
+    }
+
+    /** 分享进来的文件的名字。相册给的地址最后一段只是个编号，要向提供方查显示的名字；没有扩展名时按类型补上 */
+    private String sharedFileName(Uri uri) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (index >= 0) {
+                    name = cursor.getString(index);
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "query display name failed: " + uri, e);
+        }
+        if (name == null || name.trim().isEmpty()) {
+            name = uri.getLastPathSegment();
+        }
+        // 文件名里不能有路径分隔符
+        name = name == null ? "" : name.replace('/', '_').replace('\\', '_').trim();
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+            name = "shared";
+        }
+        if (name.lastIndexOf('.') <= 0) {
+            String extension = null;
             try {
-                // 从分享的uri中构造文件描述符
-                ParcelFileDescriptor inputPFD = getContentResolver().openFileDescriptor(data_uri, "r");
-                FileDescriptor fd = inputPFD.getFileDescriptor();
-                // 获得文件路径，这个路径不能直接拿来读，只是为了计算出文件名
-                String filePath = data_uri.getPath();
-                String fileName = filePath.substring(filePath.lastIndexOf('/') + 1, filePath.length());
-                Log.i(TAG, fileName);
-                // 需要生成的文件
-                String targetPath = getCacheDir().getPath() + "/" + fileName;
-                File file = new File(targetPath);
-                FileInputStream fileInputStream = new FileInputStream(fd);
-                // 进行复制
-                copyFileUsingFileChannels(fileInputStream, file);
-//                copyFileUsingFileStreams(fileInputStream, file);
-                Log.e(TAG, this.getCacheDir().getPath());
-                runOnUiThread(() -> {
-                    channel.invokeMethod("send_file", targetPath);
-                });
-//                byte[] b = new byte[10];
-//                Log.e("MainActivity", "File success read" + fileInputStream.read(b));
-            } catch (FileNotFoundException e) {
-                e.printStackTrace();
-                Log.e("MainActivity", "File not found.");
-                return;
-            } catch (IOException e) {
-                e.printStackTrace();
+                String type = getContentResolver().getType(uri);
+                if (type != null) {
+                    extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "get type failed: " + uri, e);
             }
-            Log.d(TAG, data_uri.toString());
-        } else if (intent.getAction() == Intent.ACTION_SEND_MULTIPLE) {
-            List<Uri> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            for (int i = 0; i < uris.size(); i++) {
-                Log.d(TAG, i + ":" + uris.get(i).toString());
-                int finalI = i;
-                runOnUiThread(() -> {
-                    channel.invokeMethod("send_file", getRealPath(uris.get(finalI)));
-                });
+            if (extension != null && !extension.isEmpty()) {
+                name = name + "." + extension;
             }
         }
-    }
-
-    private String getRealPath(Uri fileUrl) {
-        String fileName = null;
-        if (fileUrl != null) {
-            Log.d(TAG, fileUrl.getScheme());
-            if (fileUrl.getScheme().compareTo("content") == 0) // content://开头的uri
-            {
-//                Uri uri = Uri.parse(fileUrl.getPath());
-                fileName = fileUrl.getPath();
-//                Cursor cursor = this.getContentResolver().query(fileUrl, null, null, null, null);
-//                if (cursor != null && cursor.moveToFirst()) {
-//                    try {
-//                        int column_index = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATA);
-//                        fileName = cursor.getString(column_index); // 取出文件路径
-//                    } catch (IllegalArgumentException e) {
-//                        e.printStackTrace();
-//                    } finally {
-//                        cursor.close();
-//                    }
-//                }
-            } else if (fileUrl.getScheme().compareTo("file") == 0) // file:///开头的uri
-            {
-                fileName = fileUrl.getPath();
-            }
+        // 文件名太长建不出来（一般上限 255 字节，一个汉字占 3 字节）
+        if (name.length() > 80) {
+            int dot = name.lastIndexOf('.');
+            String extension = dot > 0 && name.length() - dot <= 10 ? name.substring(dot) : "";
+            name = name.substring(0, 80 - extension.length()) + extension;
         }
-        return fileName;
+        return name;
     }
 
     @Override
     public void configureFlutterEngine(@NonNull FlutterEngine flutterEngine) {
         super.configureFlutterEngine(flutterEngine);
-//        flutterEngine.en
         channel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "send_channel");
-        // channel.setMethodCallHandler(new MethodChannel.MethodCallHandler() {
-        //     @Override
-        //     public void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
-        //         if (Objects.equals(call.method, "island")) {
-        //             Intent intent = new Intent(MainActivity.this, ConstIsland.class);
-        //             startActivity(intent);
-        //         }
-        //     }
-        // });
+        // Dart 开好文件服务、能发文件之后来取冷启动时攒下的分享（见 lib/services/share_intent_service.dart），
+        // 之后的分享直接交过去
+        channel.setMethodCallHandler((call, result) -> {
+            if ("take_shares".equals(call.method)) {
+                dartReady = true;
+                result.success(new ArrayList<>(pendingShares));
+                pendingShares.clear();
+            } else {
+                result.notImplemented();
+            }
+        });
     }
 }

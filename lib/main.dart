@@ -16,6 +16,7 @@ import 'package:file_manager/file_manager.dart' as file_manager;
 import 'services/clipboard_service.dart';
 import 'services/desktop_service.dart';
 import 'services/discovery_service.dart';
+import 'services/share_intent_service.dart';
 import 'controllers/controllers.dart';
 import 'common/config.dart';
 import 'root_view.dart';
@@ -35,6 +36,9 @@ Future<void> initSetting() async {
 
 bool pop = false;
 Stopwatch _serverStartWatch = Stopwatch();
+
+/// DeviceController.init() 拿本机 id 和地址，分享进来的文件要等它完成才能发，见 [initApp]
+Future<void> _deviceInit = Future.value();
 
 Future<void> main() async {
   runZonedGuarded<void>(
@@ -66,7 +70,9 @@ Future<void> main() async {
       }
       Get.put(SettingController());
       Get.put(LanAddressController());
-      Get.put(DeviceController()..init());
+      final DeviceController devices = DeviceController();
+      _deviceInit = devices.init();
+      Get.put(devices);
       Get.put(ChatController()..init());
       Get.put(FileController());
       Get.put(DownloadController());
@@ -139,6 +145,9 @@ Future<void> initApp() async {
   await ChatService.start();
   _serverStartWatch.stop();
   Log.i('Server ready time: ${_serverStartWatch.elapsedMilliseconds} ms');
+  if (GetPlatform.isAndroid) {
+    await _startShareIntent();
+  }
   String udpData = '';
   udpData += await UniqueUtil.getDevicesId();
   udpData += ',${ChatService.port}';
@@ -146,6 +155,18 @@ Future<void> initApp() async {
   DiscoveryService.instance.startBroadcast(udpData);
   await initApi('Speed Share', Config.versionName);
   requestManageStorage();
+}
+
+/// 接收别的应用分享到速享的文件和文字。文件消息里要带文件服务的端口和本机地址，
+/// 所以等文件服务开好、DeviceController 初始化完再接。放在广播本机之前：冷启动时分享的内容先进聊天记录，
+/// 设备连上时随聊天记录补发过去，不会在它刚连上的那一刻再单独发一遍
+Future<void> _startShareIntent() async {
+  try {
+    await _deviceInit;
+    await ShareIntentService.forApp().start();
+  } catch (e, s) {
+    Log.e('Start share intent failed: $e\n$s');
+  }
 }
 
 extension SizeExt on Size {
