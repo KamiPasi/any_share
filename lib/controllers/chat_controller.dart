@@ -118,7 +118,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
   }
 
   /// 收到别的设备或浏览器发来的消息
-  void receiveMessage(Map<String, dynamic> data) {
+  Future<void> receiveMessage(Map<String, dynamic> data) async {
     Log.i('handleMessage :$data');
     MessageBaseInfo info = MessageBaseInfo.resolveMessage(data);
     final ReceivedMessage received = roomLog.receive(data, deviceController.uniqueKey);
@@ -135,7 +135,12 @@ class ChatController extends GetxController with WidgetsBindingObserver {
       webHub.add(data);
     }
     // 补发的历史消息一来就是一串，不振动
-    handleMessage(info, messageItems, quiet: data['history'] == true);
+    await handleMessage(
+      info,
+      messageItems,
+      quiet: data['history'] == true,
+      onDropped: () => roomLog.forget(data),
+    );
   }
 
   /// 本机重开前自己发的消息，别的设备补发回来了，照自己发的样子显示
@@ -302,8 +307,14 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     return sendHistoryMessages(device, roomLog.replay(full: device.sessionId != null, myId: deviceController.uniqueKey));
   }
 
-  /// 处理收到的消息。[quiet] 为 true 时不振动，补发的历史消息用
-  Future<void> handleMessage(MessageBaseInfo info, List<Widget?> children, {bool quiet = false}) async {
+  /// 处理收到的消息。[quiet] 为 true 时不振动，补发的历史消息用；
+  /// 文件的发送者连不上、消息没显示出来时调用 [onDropped]
+  Future<void> handleMessage(
+    MessageBaseInfo info,
+    List<Widget?> children, {
+    bool quiet = false,
+    VoidCallback? onDropped,
+  }) async {
     if (info.deviceId == deviceController.uniqueKey) {
       return;
     }
@@ -364,6 +375,7 @@ class ChatController extends GetxController with WidgetsBindingObserver {
         urlPrefix ??= await getCorrectUrlWithAddressAndPort(fileMessage.addrs ?? [], fileMessage.port);
         if (urlPrefix == null) {
           Log.w('No reachable address for file message ${fileMessage.fileName}');
+          onDropped?.call();
           return;
         }
         fileMessage.url = '$urlPrefix:${fileMessage.port}';

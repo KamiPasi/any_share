@@ -66,6 +66,19 @@ void main() {
     expect(log.messages, [file]);
   });
 
+  test('没显示出来的消息忘掉：之后再收到这一条还能显示，也不转给别的设备', () {
+    final log = RoomLog([]);
+    final file = _message('', type: 'file', id: 'f2');
+    expect(log.receive(file, _me), ReceivedMessage.show);
+    log.forget(file);
+    expect(log.messages, isEmpty);
+    expect(log.receive(Map.of(file), _me), ReceivedMessage.show);
+    expect(log.messages, hasLength(1));
+    // 没有 msgId 的不受影响
+    log.forget(_message('旧版本发的'));
+    expect(log.messages, hasLength(1));
+  });
+
   test('补发：新版本给全部记录，旧版本只给本机发的', () {
     final log = RoomLog([]);
     final mine = log.send(_message('电脑发的', from: _me, deviceType: 'windows'));

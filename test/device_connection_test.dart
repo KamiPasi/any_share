@@ -370,6 +370,36 @@ void main() {
       expect(chat.messageItems.length, before + 2);
     });
 
+    test('发文件的设备连不上时不显示，也不算收到过：它回来后自己补发的那一份照样显示', () async {
+      final ServerSocket closed = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final int closedPort = closed.port;
+      await closed.close();
+      final Map<String, dynamic> file = {
+        'msgType': 'file',
+        'deviceName': 'tablet',
+        'deviceId': 'tablet',
+        'deviceType': 'android',
+        'fileName': 'a.txt',
+        'filePath': '/a.txt',
+        'fileSize': '3 B',
+        'addrs': ['127.0.0.1'],
+        'port': closedPort,
+        'msgId': RoomLog.newId(),
+        'history': true,
+      };
+      bool logged() => chat.messageCache.any((m) => m['msgId'] == file['msgId']);
+      final int before = chat.messageItems.length;
+      // 电脑转来平板发的文件，平板这会儿连不上
+      await chat.receiveMessage(file);
+      expect(chat.messageItems.length, before);
+      expect(logged(), isFalse);
+
+      // 平板回来了，自己补发这一条
+      await chat.receiveMessage({...file, 'port': phone.port});
+      expect(chat.messageItems.length, before + 1);
+      expect(logged(), isTrue);
+    });
+
     test('对方换了端口重新连进来，之后的消息发到新端口', () async {
       await chat.handleMessage(join(session: 's1'), []);
       final _Peer reopened = _Peer();

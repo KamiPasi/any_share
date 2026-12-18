@@ -63,6 +63,17 @@ class RoomLog {
     return message['deviceId'] == myId ? ReceivedMessage.mine : ReceivedMessage.show;
   }
 
+  /// 收到的 [message] 最后没显示出来（文件的发送者连不上）：当作没收到过，也不转给别的设备。
+  /// 发送者回来后自己补发这一条时还能显示
+  void forget(Map<String, dynamic> message) {
+    final Object? id = message['msgId'];
+    if (id is! String) {
+      return;
+    }
+    _seen.remove(id);
+    messages.removeWhere((m) => m['msgId'] == id);
+  }
+
   /// 要补发给一台设备的消息。[full] 为 true 时补发全部记录，对方能按 msgId 去重；
   /// 对方是旧版本时只补发本机 [myId] 自己发的，和旧版本的做法一样
   List<Map<String, dynamic>> replay({required bool full, required String myId}) {
