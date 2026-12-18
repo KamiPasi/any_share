@@ -114,11 +114,19 @@ class _Peer {
   late HttpServer _server;
   final List<Map<String, dynamic>> received = [];
 
+  /// 为 false 时 /ping 回 503，像连不上一样，定时检测会一直当它离线
+  bool answersPing = true;
+
   int get port => _server.port;
 
   Future<void> start() async {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server.listen((request) async {
+      if (request.uri.path == '/ping' && !answersPing) {
+        request.response.statusCode = HttpStatus.serviceUnavailable;
+        await request.response.close();
+        return;
+      }
       if (request.method == 'POST') {
         received.add(jsonDecode(await utf8.decoder.bind(request).join()));
       }
@@ -180,7 +188,7 @@ void main() {
       expect(h.tips, isEmpty);
     });
 
-    test('没有设备在线：照样交给聊天（进聊天记录），提示没有发出去', () async {
+    test('没有设备在线：照样交给聊天（进聊天记录），提示设备连上后会自动发过去', () async {
       final _Harness h = _Harness();
       await h.service.handle(const SharedContent(files: ['/a.jpg']));
       expect(h.files, ['/a.jpg']);
@@ -382,9 +390,12 @@ void main() {
       expect(pc.received.last['fileName'], 'IMG_0001.jpg');
     });
 
-    test('在线过的设备掉线时分享：它重开速享再连上来时收到一次', () async {
+    /// 电脑先连上，再掉线（连不上了，定时检测也当它离线），这时分享
+    Future<void> shareWhilePcOffline() async {
       await chat.handleMessage(join(), []);
-      // 检测到它掉线了
+      pc.answersPing = false;
+      // 等正在做的检测做完，免得它把电脑又标成在线
+      await Future.delayed(const Duration(milliseconds: 100));
       devices.connectDevice.single.isAlive = false;
       devices.update();
       pc.received.clear();
@@ -392,10 +403,38 @@ void main() {
       await service().handle(SharedContent(files: [photo.path]));
       expect(tips, [ShareIntentService.noDeviceTip]);
       expect(pc.received, isEmpty);
+    }
 
+    /// 电脑收到的分享文件消息的 msgId。定时检测也在跑，补发可能不止一次，电脑按 msgId 去重，只显示一条
+    Set<Object?> sharedFileIds() => {
+          for (final Map<String, dynamic> message in pc.received)
+            if (message['msgType'] == 'file' && message['fileName'] == 'IMG_0001.jpg') message['msgId'],
+        };
+
+    test('在线过的设备掉线时分享：它重开速享再连上来时收到', () async {
+      await shareWhilePcOffline();
+      pc.answersPing = true;
       await chat.handleMessage(join(session: 's2'), []);
-      expect(pc.types, ['join', 'file']);
-      expect(pc.received.last['fileName'], 'IMG_0001.jpg');
+      expect(pc.types, contains('join'));
+      expect(sharedFileIds(), hasLength(1));
+    });
+
+    test('在线过的设备掉线时分享：它没重开、又发连接消息连回来时收到', () async {
+      await shareWhilePcOffline();
+      pc.answersPing = true;
+      await chat.handleMessage(join(), []);
+      expect(pc.types, contains('join'));
+      expect(sharedFileIds(), hasLength(1));
+    });
+
+    test('在线过的设备掉线时分享：定时检测发现它又在线时收到', () async {
+      await shareWhilePcOffline();
+      pc.answersPing = true;
+      await devices.checkAlive(devices.connectDevice.single);
+      expect(devices.availableDevice(), 1);
+      await _eventually(() => sharedFileIds().isNotEmpty);
+      await Future.delayed(const Duration(milliseconds: 300));
+      expect(sharedFileIds(), hasLength(1));
     });
 
     test('刚启动时分享、等待期间设备连上了：不提示，设备只收到一次', () async {

@@ -78,9 +78,9 @@ class ShareIntentService {
   /// 刚启动时设备之间要过几秒才连上，这段时间里没有设备在线先不提示，见 [graceUntil]
   static const Duration startupGrace = Duration(seconds: 10);
 
-  /// 不说「设备连上后会自动发过去」：在线过的设备掉线后没重开速享、自己又连回来时，
-  /// 不会补发它掉线期间的消息，只有第一次连上来、或者重开速享后连上来的设备才会随聊天记录收到
-  static const String noDeviceTip = '还没有设备在线，没有发出去';
+  /// 分享的内容进了聊天室的记录，速享开着时，之后新加入、重开速享后再连进来、掉线后又连上的设备
+  /// 都会收到补发（见 RoomLog）。只有 2.3.2 及以前的设备掉线后靠定时检测恢复在线时收不到
+  static const String noDeviceTip = '还没有设备在线，设备连上后会自动发过去';
   static const String readFailedTip = '分享的文件读取失败，没有发出去';
   static const String nothingToSendTip = '没有可以发送的内容';
   static String partlyFailedTip(int count) => '有 $count 个文件读取失败，没有发出去';
