@@ -259,9 +259,10 @@ class ChatController extends GetxController with WidgetsBindingObserver {
     }
   }
 
-  Future<void> sendHistoryMessages(Device device) async {
+  /// 把 [messages]（不传就是本机发过的全部消息）按顺序补发给 [device]
+  Future<void> sendHistoryMessages(Device device, [List<Map<String, dynamic>>? messages]) async {
     // 一条发完再发下一条，对方按原来的顺序显示
-    for (Map<String, dynamic> data in List.of(messageCache)) {
+    for (Map<String, dynamic> data in messages ?? List.of(messageCache)) {
       await deviceController.send(data, device);
     }
   }
@@ -298,6 +299,9 @@ class ChatController extends GetxController with WidgetsBindingObserver {
           return;
         }
         final JoinRegistration registration = deviceController.registerJoin(joinMessage, urlPrefix);
+        // 要补发的消息和登记同时取好，中间不能 await：登记之后新发的消息会经 sendToAll 直接发给它，
+        // 晚一步取的话，这些消息又会被补发一遍，对方收到两条
+        final List<Map<String, dynamic>>? history = registration.needsHistory ? List.of(messageCache) : null;
         // 对方发来的不是回复（它刚启动、刚发现本机，或者手动连过来），都要回一条，它才会把本机加进设备列表。
         // 以前只在本机觉得还没回过时才回：对方重启得快，或者重启前的端口还被占着，本机察觉不到，
         // 就再也不回了，对方一直连不上
@@ -305,8 +309,8 @@ class ChatController extends GetxController with WidgetsBindingObserver {
           await sendJoinMessageByUrl('$urlPrefix:${joinMessage.messagePort}', reply: true);
         }
         // 先回连接消息再补发，对方先知道本机是谁
-        if (registration.needsHistory) {
-          await sendHistoryMessages(registration.device);
+        if (history != null) {
+          await sendHistoryMessages(registration.device, history);
         }
         return;
       case FileMessage:

@@ -20,13 +20,18 @@ class _Peer {
   late HttpServer _server;
   final List<Map<String, dynamic>> received = [];
 
+  /// 收到 POST、回应之前调用
+  void Function(Map<String, dynamic> message)? onPost;
+
   int get port => _server.port;
 
   Future<void> start() async {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server.listen((request) async {
       if (request.method == 'POST') {
-        received.add(jsonDecode(await utf8.decoder.bind(request).join()));
+        final Map<String, dynamic> message = jsonDecode(await utf8.decoder.bind(request).join());
+        received.add(message);
+        onPost?.call(message);
       }
       request.response.write(request.uri.path == '/ping' ? 'pong' : 'success');
       await request.response.close();
@@ -266,6 +271,23 @@ void main() {
       // 对方的回复不再回，免得来回发个不停
       await chat.handleMessage(join(session: 's2', reply: true), []);
       expect(phone.received, isEmpty);
+    });
+
+    test('对方刚连上、本机还没开始补发时正好发了新消息：新消息只发一遍', () async {
+      chat.messageCache.add(text('之前的消息'));
+      phone.onPost = (message) {
+        // 本机回复了连接消息、还没开始补发，这时用户发了一条新消息
+        if (message['msgType'] == 'join' && message['reply'] == true) {
+          chat.sendMessage(TextMessage(content: '同时发的新消息', deviceName: 'windows'));
+        }
+      };
+      await chat.handleMessage(join(session: 's1'), []);
+      List<String?> contents() => [for (final message in phone.received) message['content']];
+      await _eventually(() => contents().contains('同时发的新消息'));
+      // sendToAll 不等发完，多等一会儿，确认没有第二条
+      await Future.delayed(const Duration(milliseconds: 300));
+      expect(contents().where((content) => content == '同时发的新消息'), hasLength(1));
+      expect(contents().where((content) => content == '之前的消息'), hasLength(1));
     });
 
     test('对方换了端口重新连进来，之后的消息发到新端口', () async {
