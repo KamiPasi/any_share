@@ -180,7 +180,7 @@ void main() {
       expect(h.tips, isEmpty);
     });
 
-    test('没有设备在线：照样发出（进聊天记录），提示设备连上后会自动发过去', () async {
+    test('没有设备在线：照样交给聊天（进聊天记录），提示没有发出去', () async {
       final _Harness h = _Harness();
       await h.service.handle(const SharedContent(files: ['/a.jpg']));
       expect(h.files, ['/a.jpg']);
@@ -224,7 +224,7 @@ void main() {
     test('有文件读取失败、也没有设备在线：一起提示', () async {
       final _Harness h = _Harness();
       await h.service.handle(const SharedContent(files: ['/a.jpg'], failed: 1));
-      expect(h.tips, ['${ShareIntentService.partlyFailedTip(1)}；${ShareIntentService.noDeviceTip}']);
+      expect(h.tips, [ShareIntentService.noDevicePartlyFailedTip(1)]);
     });
 
     test('文件全都读取失败：提示没有发出去，不用等设备', () async {
@@ -370,7 +370,7 @@ void main() {
     });
     tearDown(() => pc.close());
 
-    test('没有设备在线时分享：文件进聊天记录，设备连上后收到一次', () async {
+    test('没有设备在线时分享：文件进聊天记录，之后第一次连上来的设备收到一次', () async {
       await service().handle(SharedContent(files: [photo.path]));
       expect(tips, [ShareIntentService.noDeviceTip]);
       expect(chat.messageItems, hasLength(1));
@@ -378,6 +378,22 @@ void main() {
       expect(pc.received, isEmpty);
 
       await chat.handleMessage(join(), []);
+      expect(pc.types, ['join', 'file']);
+      expect(pc.received.last['fileName'], 'IMG_0001.jpg');
+    });
+
+    test('在线过的设备掉线时分享：它重开速享再连上来时收到一次', () async {
+      await chat.handleMessage(join(), []);
+      // 检测到它掉线了
+      devices.connectDevice.single.isAlive = false;
+      devices.update();
+      pc.received.clear();
+
+      await service().handle(SharedContent(files: [photo.path]));
+      expect(tips, [ShareIntentService.noDeviceTip]);
+      expect(pc.received, isEmpty);
+
+      await chat.handleMessage(join(session: 's2'), []);
       expect(pc.types, ['join', 'file']);
       expect(pc.received.last['fileName'], 'IMG_0001.jpg');
     });

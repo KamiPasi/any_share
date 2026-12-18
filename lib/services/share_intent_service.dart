@@ -78,10 +78,13 @@ class ShareIntentService {
   /// 刚启动时设备之间要过几秒才连上，这段时间里没有设备在线先不提示，见 [graceUntil]
   static const Duration startupGrace = Duration(seconds: 10);
 
-  static const String noDeviceTip = '还没有设备在线，设备连上后会自动发过去';
+  /// 不说「设备连上后会自动发过去」：在线过的设备掉线后没重开速享、自己又连回来时，
+  /// 不会补发它掉线期间的消息，只有第一次连上来、或者重开速享后连上来的设备才会随聊天记录收到
+  static const String noDeviceTip = '还没有设备在线，没有发出去';
   static const String readFailedTip = '分享的文件读取失败，没有发出去';
   static const String nothingToSendTip = '没有可以发送的内容';
   static String partlyFailedTip(int count) => '有 $count 个文件读取失败，没有发出去';
+  static String noDevicePartlyFailedTip(int count) => '$noDeviceTip；另外有 $count 个文件读取失败';
 
   final MethodChannel channel;
 
@@ -101,7 +104,7 @@ class ShareIntentService {
   final void Function(String message) notify;
 
   /// 在这之前没有设备在线时，先等到这个时候再决定要不要提示。
-  /// 分享的内容这时已经进了聊天记录，设备连上后会随聊天记录补发过去
+  /// 分享的内容这时已经进了聊天记录，刚启动时连上来的设备都是第一次连上，会随聊天记录收到
   final DateTime? graceUntil;
 
   /// 开始接收分享，先取走 MainActivity 冷启动时攒下的。
@@ -174,12 +177,10 @@ class ShareIntentService {
         notify(outcome.failed > 0 ? readFailedTip : nothingToSendTip);
         return;
       }
-      final List<String> tips = [
-        if (outcome.failed > 0) partlyFailedTip(outcome.failed),
-        if (!await _hasOnlineDevice()) noDeviceTip,
-      ];
-      if (tips.isNotEmpty) {
-        notify(tips.join('；'));
+      if (!await _hasOnlineDevice()) {
+        notify(outcome.failed > 0 ? noDevicePartlyFailedTip(outcome.failed) : noDeviceTip);
+      } else if (outcome.failed > 0) {
+        notify(partlyFailedTip(outcome.failed));
       }
     } catch (e, s) {
       Log.e('Report share failed: $e\n$s');
